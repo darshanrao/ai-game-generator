@@ -1,14 +1,17 @@
 """
 Tool executor for the game generation agent.
-Handles execution of write_file, read_file, list_directory, run_build, and get_phaser_docs tools.
+Handles execution of write_file, read_file, list_directory, run_build, run_playtest, and get_phaser_docs tools.
 """
 import asyncio
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, List
 import logging
 import httpx
 
 logger = logging.getLogger(__name__)
+
+# Path to invariant checker script
+INVARIANT_CHECKER_PATH = Path(__file__).parent.parent / "templates" / "invariant_checker.js"
 
 
 class ToolExecutor:
@@ -46,6 +49,9 @@ class ToolExecutor:
             return self._list_directory(tool_input["path"])
         elif tool_name == "run_build":
             return await self._run_build()
+        elif tool_name == "run_playtest":
+            duration = tool_input.get("duration", 5)
+            return await self._run_playtest(duration)
         elif tool_name == "get_phaser_docs":
             return await self._get_phaser_docs(tool_input["query"])
         else:
@@ -243,6 +249,188 @@ class ToolExecutor:
             logger.error(f"Build process error: {e}")
             self.last_build_success = False
             return f"BUILD ERROR: {str(e)}"
+
+    async def _run_playtest(self, duration: int = 5) -> str:
+        """
+        Run headless playtest to detect runtime errors.
+
+        Detects:
+        1. JS exceptions/crashes
+        2. Game canvas not rendering
+        3. Infinite loop/freeze (timeout)
+        4. Missing assets (404 errors)
+        5. Invariant violations (from injected checker)
+
+        Args:
+            duration: Seconds to run the game (default: 5)
+
+        Returns:
+            Playtest report with any errors found
+        """
+        # Check if build was successful
+        if not self.last_build_success:
+            return "PLAYTEST SKIPPED: Build was not successful. Run build first."
+
+        try:
+            from playwright.async_api import async_playwright
+        except ImportError:
+            logger.error("Playwright not installed")
+            return "PLAYTEST ERROR: Playwright not installed. Run: pip install playwright && playwright install chromium"
+
+        # Collected errors
+        js_errors: List[str] = []
+        network_errors: List[str] = []
+        
+        dist_path = self.game_path / "dist"
+        index_path = dist_path / "index.html"
+        if not index_path.exists():
+            return "PLAYTEST ERROR: dist/index.html not found. Build may have failed."
+
+        # Start a local HTTP server for the game (required for ES modules)
+        import http.server
+        import threading
+        import socket
+        
+        def find_free_port():
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(('', 0))
+                return s.getsockname()[1]
+        
+        port = find_free_port()
+        
+        class QuietHandler(http.server.SimpleHTTPRequestHandler):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, directory=str(dist_path), **kwargs)
+            def log_message(self, format, *args):
+                pass  # Suppress logging
+        
+        httpd = http.server.HTTPServer(('127.0.0.1', port), QuietHandler)
+        server_thread = threading.Thread(target=httpd.serve_forever)
+        server_thread.daemon = True
+        server_thread.start()
+        
+        game_url = f"http://127.0.0.1:{port}/index.html"
+        logger.info(f"Starting playtest for {duration}s: {game_url}")
+
+        try:
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(headless=True)
+                context = await browser.new_context()
+                page = await context.new_page()
+
+                # Collect JS errors
+                def handle_page_error(error):
+                    error_msg = str(error)
+                    js_errors.append(f"[JS_ERROR] {error_msg}")
+                    logger.warning(f"JS Error: {error_msg}")
+
+                page.on("pageerror", handle_page_error)
+
+                # Collect console errors
+                def handle_console(msg):
+                    if msg.type == "error":
+                        js_errors.append(f"[CONSOLE_ERROR] {msg.text}")
+
+                page.on("console", handle_console)
+
+                # Collect 404 errors
+                def handle_response(response):
+                    if response.status >= 400:
+                        network_errors.append(f"[{response.status}] {response.url}")
+                        logger.warning(f"Network error: {response.status} {response.url}")
+
+                page.on("response", handle_response)
+
+                # Navigate to game
+                try:
+                    await page.goto(game_url, timeout=30000)
+                except Exception as e:
+                    await browser.close()
+                    httpd.shutdown()
+                    return f"PLAYTEST ERROR: Failed to load game: {str(e)}"
+
+                # Inject invariant checker script
+                if INVARIANT_CHECKER_PATH.exists():
+                    invariant_script = INVARIANT_CHECKER_PATH.read_text(encoding='utf-8')
+                    await page.evaluate(invariant_script)
+                    logger.info("Injected invariant checker")
+                else:
+                    logger.warning(f"Invariant checker not found at {INVARIANT_CHECKER_PATH}")
+
+                # Wait for game to run
+                await page.wait_for_timeout(duration * 1000)
+
+                # Check canvas
+                canvas_info = await page.evaluate("""
+                    () => {
+                        const canvas = document.querySelector('canvas');
+                        if (!canvas) return { exists: false };
+                        return {
+                            exists: true,
+                            width: canvas.width,
+                            height: canvas.height
+                        };
+                    }
+                """)
+
+                # Get invariant checker results
+                invariant_results = await page.evaluate("""
+                    () => {
+                        return {
+                            errors: window.__PHASER_ERRORS__ || [],
+                            stats: window.__PHASER_STATS__ || {}
+                        };
+                    }
+                """)
+
+                await browser.close()
+
+                # Build report
+                report_lines = ["=== PLAYTEST REPORT ===", f"Duration: {duration} seconds"]
+
+                # Canvas status
+                if canvas_info.get("exists"):
+                    report_lines.append(f"Canvas: OK ({canvas_info['width']}x{canvas_info['height']})")
+                else:
+                    report_lines.append("Canvas: NOT FOUND (game may not have rendered)")
+                    js_errors.append("[RENDER_ERROR] No canvas element found")
+
+                # FPS from invariant checker
+                stats = invariant_results.get("stats", {})
+                if stats.get("fps"):
+                    report_lines.append(f"FPS: {stats['fps']:.0f}")
+
+                # Combine all errors
+                all_errors = js_errors + network_errors
+                
+                # Add invariant errors
+                for inv_error in invariant_results.get("errors", []):
+                    error_type = inv_error.get("type", "UNKNOWN")
+                    error_msg = inv_error.get("message", "No message")
+                    all_errors.append(f"[INVARIANT:{error_type}] {error_msg}")
+
+                if all_errors:
+                    report_lines.append("")
+                    report_lines.append(f"ERRORS FOUND ({len(all_errors)}):")
+                    for error in all_errors[:10]:  # Limit to first 10 errors
+                        report_lines.append(f"  - {error}")
+                    if len(all_errors) > 10:
+                        report_lines.append(f"  ... and {len(all_errors) - 10} more errors")
+                    report_lines.append("")
+                    report_lines.append("Recommendation: Fix the errors above and rebuild.")
+                else:
+                    report_lines.append("")
+                    report_lines.append("NO ERRORS FOUND - Game appears to be running correctly!")
+
+                report = "\n".join(report_lines)
+                logger.info(f"Playtest complete: {len(all_errors)} errors found")
+                httpd.shutdown()
+                return report
+
+        except Exception as e:
+            logger.error(f"Playtest error: {e}")
+            httpd.shutdown()
+            return f"PLAYTEST ERROR: {str(e)}"
 
     async def run_install(self) -> bool:
         """

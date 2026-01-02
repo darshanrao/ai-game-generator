@@ -94,6 +94,21 @@ TOOLS = [
             "properties": {},
             "required": []
         }
+    },
+    {
+        "name": "run_playtest",
+        "description": "Run headless browser test after successful build. Detects runtime errors: JS crashes, canvas not rendering, game freezes, missing assets (404s), and physics/state bugs. Call this AFTER run_build succeeds to verify the game actually works.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "duration": {
+                    "type": "integer",
+                    "description": "Seconds to run the game (default: 5). Longer for complex games.",
+                    "default": 5
+                }
+            },
+            "required": []
+        }
     }
 ]
 
@@ -105,6 +120,7 @@ SYSTEM_PROMPT = """You are a Phaser 3.80.1 game developer agent that creates wel
 - read_file(path): Read a file's contents
 - list_directory(path): List files and folders in a directory
 - run_build(): Compile the game and check for errors
+- run_playtest(duration): Run headless browser test to detect runtime errors
 
 ## IMPORTANT: Documentation Lookup
 You have access to get_phaser_docs(query) to search Phaser 3 documentation.
@@ -144,7 +160,23 @@ src/
 6. Create/update src/main.ts that imports and uses all scenes
 7. Run build to check for errors
 8. Fix any import/type errors by reading and rewriting files
-9. Repeat until build succeeds
+9. Once build succeeds, run_playtest() to verify the game works at runtime
+10. If playtest reports errors (JS crashes, 404s, physics bugs), fix them and rebuild
+11. Repeat until both build AND playtest succeed
+
+## Testing Workflow (IMPORTANT)
+After run_build succeeds, ALWAYS call run_playtest() to verify:
+- No JavaScript runtime errors or crashes
+- Game canvas renders correctly
+- Game doesn't freeze
+- No missing assets (404s)
+- Physics bodies don't have NaN positions
+
+If playtest reports errors, analyze them and fix the code. Common issues:
+- "Cannot read property 'x' of undefined" → Object accessed before creation
+- "NaN position" → Physics body position not initialized
+- "Canvas not found" → Game initialization failed
+- "404" errors → Missing texture/asset references
 
 ## File Templates
 
