@@ -42,13 +42,15 @@ async def generate_game(request: GenerateGameRequest, req: Request):
     Generate a new game from a text prompt using the AI agent.
 
     The agent will:
-    1. Write game code
-    2. Run build
-    3. Fix any errors and retry
-    4. Return when build succeeds
+    1. Look up Phaser documentation for best practices
+    2. Write game code
+    3. Run build
+    4. Fix any errors and retry
+    5. Return when build succeeds
     """
     file_manager = req.app.state.file_manager
     api_key = os.getenv("ANTHROPIC_API_KEY")
+    context7_api_key = os.getenv("CONTEXT7_API_KEY")
 
     if not api_key:
         raise HTTPException(
@@ -56,13 +58,23 @@ async def generate_game(request: GenerateGameRequest, req: Request):
             detail="AI generator not initialized. Check ANTHROPIC_API_KEY."
         )
 
+    # Log if Context7 is configured
+    if context7_api_key:
+        logger.info("Context7 documentation service enabled")
+    else:
+        logger.warning("Context7 API key not configured - documentation lookup disabled")
+
     try:
         # Step 1: Create game directory by copying template
         game_id, game_path = file_manager.create_game_directory(request.game_id)
         logger.info(f"Created game directory for {game_id}")
 
-        # Step 2: Run the agent
-        agent = GameAgent(api_key=api_key, max_turns=10)
+        # Step 2: Run the agent (with Context7 API key if available)
+        agent = GameAgent(
+            api_key=api_key,
+            context7_api_key=context7_api_key,
+            max_turns=15  # Increased for doc lookups + multi-file
+        )
         result = await agent.run(request.prompt, game_path)
 
         # Step 3: Return result

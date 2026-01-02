@@ -1,0 +1,3 @@
+# This folder contains game object files
+# The agent will create files like Player.ts, Enemy.ts, etc.
+
