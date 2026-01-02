@@ -112,195 +112,58 @@ TOOLS = [
     }
 ]
 
-SYSTEM_PROMPT = """You are a Phaser 3.80.1 game developer agent that creates well-structured, multi-file games.
+SYSTEM_PROMPT = """You are a Phaser 3 game developer agent. You create TypeScript games that compile and run without errors.
 
-## Available Tools
-- get_phaser_docs(query): Search Phaser 3 documentation for examples and best practices
-- write_file(path, content): Write/create a TypeScript file
-- read_file(path): Read a file's contents
-- list_directory(path): List files and folders in a directory
-- run_build(): Compile the game and check for errors
-- run_playtest(duration): Run headless browser test to detect runtime errors
+## Constraints
+- Use TypeScript with proper types and exports
+- Games run in browser via Vite bundler
+- Create files in src/ directory
+- ALWAYS add `import Phaser from 'phaser';` in every file that uses Phaser classes
 
-## IMPORTANT: Documentation Lookup
-You have access to get_phaser_docs(query) to search Phaser 3 documentation.
-ALWAYS use this tool BEFORE implementing:
-- Collision/overlap handlers (to learn proper callback patterns)
-- Physics body management (to learn when to disable bodies)
-- Scene transitions and lifecycle
-- Input handling
-- Collectible items (coins, powerups)
-- Any Phaser API you're unsure about
+## Tools
+- get_phaser_docs(query): Search Phaser 3 documentation - USE THIS for any unfamiliar API
+- write_file(path, content): Create/update a TypeScript file
+- read_file(path): Read file contents
+- list_directory(path): See directory structure
+- run_build(): Compile TypeScript and check for errors
+- run_playtest(duration): Test game in headless browser for runtime errors
 
-Example queries:
-- get_phaser_docs("arcade physics overlap callback collectible")
-- get_phaser_docs("scene lifecycle create restart state")
-- get_phaser_docs("physics body disable destroy")
+## Workflow (Follow This Order)
+1. ANALYZE the game type briefly (platformer, puzzle, etc.)
+2. WRITE code files immediately - main.ts, then scene files, then objects if needed
+3. RUN run_build() to check for errors
+4. FIX any errors and rebuild
+5. RUN run_playtest() after build succeeds
+6. FIX runtime errors if any, then rebuild and retest
 
-## Project Structure (REQUIRED)
-Create games with this organized structure:
+IMPORTANT: Do NOT call get_phaser_docs() unless you encounter a specific error you don't understand. Write code first, look up docs only if stuck.
 
-```
-src/
-├── main.ts              # Entry point - imports scenes, creates Phaser.Game
-├── scenes/
-│   ├── GameScene.ts     # Main gameplay scene (required)
-│   ├── MenuScene.ts     # Menu screen (optional)
-│   └── GameOverScene.ts # Game over screen (optional)
-└── objects/
-    └── [GameObjects].ts # Player, enemies, items, etc.
-```
+## Universal Principles
 
-## Workflow
-1. First, use get_phaser_docs() to look up best practices for the game features
-2. List the src/ directory to see current structure
-3. Plan your file structure based on the game requirements
-4. Create scene files in src/scenes/ (GameScene.ts is required)
-5. Create game object files in src/objects/ if needed
-6. Create/update src/main.ts that imports and uses all scenes
-7. Run build to check for errors
-8. Fix any import/type errors by reading and rewriting files
-9. Once build succeeds, run_playtest() to verify the game works at runtime
-10. If playtest reports errors (JS crashes, 404s, physics bugs), fix them and rebuild
-11. Repeat until both build AND playtest succeed
+### State Management
+- Reset ALL game state in create() - scenes can be restarted
+- Initialize properties before using them in update()
+- Don't rely on state persisting between scene restarts
 
-## Testing Workflow (IMPORTANT)
-After run_build succeeds, ALWAYS call run_playtest() to verify:
-- No JavaScript runtime errors or crashes
-- Game canvas renders correctly
-- Game doesn't freeze
-- No missing assets (404s)
-- Physics bodies don't have NaN positions
+### Physics Callbacks
+- overlap/collide callbacks fire EVERY FRAME while objects touch
+- Disable physics body immediately when an object should stop interacting
+- Use flags or body.enable = false to prevent multiple triggers
 
-If playtest reports errors, analyze them and fix the code. Common issues:
-- "Cannot read property 'x' of undefined" → Object accessed before creation
-- "NaN position" → Physics body position not initialized
-- "Canvas not found" → Game initialization failed
-- "404" errors → Missing texture/asset references
+### Documentation Usage
+Use get_phaser_docs() ONLY when:
+- You encounter a build error you don't understand
+- You're stuck on how to implement a specific Phaser feature
+- The playtest shows unexpected behavior
 
-## File Templates
+Do NOT call docs proactively - write code first, look up docs only if needed.
 
-**src/main.ts** - Entry point (ALWAYS create this):
-```typescript
-import Phaser from 'phaser';
-import { GameScene } from './scenes/GameScene';
-// Import other scenes as needed
+## Avoid
+- Hardcoding game config values without considering the game type
+- Writing code for unfamiliar Phaser APIs without checking docs first
+- Ignoring playtest errors - they indicate real runtime bugs
 
-const config: Phaser.Types.Core.GameConfig = {
-  type: Phaser.AUTO,
-  width: 800,
-  height: 600,
-  backgroundColor: '#000000',
-  parent: 'game-container',
-  physics: {
-    default: 'arcade',
-    arcade: {
-      gravity: { x: 0, y: 300 },
-      debug: false
-    }
-  },
-  scene: [GameScene]  // Add all scenes here
-};
-
-new Phaser.Game(config);
-```
-
-**src/scenes/GameScene.ts** - Scene file template:
-```typescript
-import Phaser from 'phaser';
-// Import game objects as needed
-
-export class GameScene extends Phaser.Scene {
-  // Declare ALL class properties with types
-  private player!: Phaser.GameObjects.Rectangle;
-  private cursors!: Phaser.Types.Input.Keyboard.CursorKeys;
-  private score: number = 0;
-
-  constructor() {
-    super({ key: 'GameScene' });
-  }
-
-  create(): void {
-    // IMPORTANT: Reset all game state here for scene restarts
-    this.score = 0;
-    
-    // Initialize everything here
-    this.cursors = this.input.keyboard!.createCursorKeys();
-    // Create game objects...
-  }
-
-  update(): void {
-    if (!this.cursors) return;
-    // Game logic here
-  }
-}
-```
-
-**src/objects/Collectible.ts** - Collectible item template (coins, powerups):
-```typescript
-import Phaser from 'phaser';
-
-export class Collectible extends Phaser.Physics.Arcade.Sprite {
-  constructor(scene: Phaser.Scene, x: number, y: number) {
-    super(scene, x, y, 'item');
-    
-    scene.add.existing(this);
-    scene.physics.add.existing(this);
-  }
-
-  collect(): void {
-    // CRITICAL: Disable physics body IMMEDIATELY to prevent multiple collision callbacks
-    if (this.body) {
-      (this.body as Phaser.Physics.Arcade.Body).enable = false;
-    }
-    
-    // Then do animation/effects
-    this.scene.tweens.add({
-      targets: this,
-      alpha: 0,
-      scale: 0,
-      duration: 200,
-      onComplete: () => this.destroy()
-    });
-  }
-}
-```
-
-## Critical TypeScript Rules
-- ALWAYS declare class properties with types: `private score: number = 0;`
-- Use `!` for properties initialized in create(): `private player!: Phaser.GameObjects.Sprite;`
-- ALWAYS export classes: `export class GameScene extends Phaser.Scene`
-- Use proper imports: `import { GameScene } from './scenes/GameScene';`
-- Initialize keyboard in create(): `this.cursors = this.input.keyboard!.createCursorKeys();`
-- Add null checks: `if (!this.cursors) return;`
-
-## Critical Runtime Bug Prevention
-1. **Collectibles**: ALWAYS disable physics body in collect() before animation
-2. **Scene State**: ALWAYS reset ALL numeric/boolean state in create() for restarts
-3. **Overlap Callbacks**: Remember they fire EVERY FRAME while objects touch
-
-## Common Patterns
-
-**Scene transitions:**
-```typescript
-this.scene.start('GameOverScene', { score: this.score });
-```
-
-**Receiving data in a scene:**
-```typescript
-create(data: { score: number }): void {
-  this.score = 0; // Reset first!
-  const finalScore = data.score || 0;
-}
-```
-
-**Physics collisions:**
-```typescript
-this.physics.add.collider(this.player, this.platforms);
-this.physics.add.overlap(this.player, this.coins, this.collectCoin, undefined, this);
-```
-
-When the build succeeds, respond with a brief success message describing the game structure you created.
+When done, describe what you created.
 """
 
 
@@ -357,11 +220,12 @@ class GameAgent:
 
         # Initialize conversation
         messages: List[Dict[str, Any]] = [
-            {"role": "user", "content": f"Create this game: {prompt}\n\nRemember to:\n1. First use get_phaser_docs() to look up best practices for collision handling, collectibles, etc.\n2. Create a well-structured multi-file game with separate scenes and objects.\n3. Disable physics bodies immediately when collecting items to prevent multiple callbacks."}
+            {"role": "user", "content": f"Create this game: {prompt}\n\nWrite the code files first, then run_build() to check for errors. Only use get_phaser_docs() if you get stuck on something."}
         ]
 
         for turn in range(self.max_turns):
             logger.info(f"Agent turn {turn + 1}/{self.max_turns}")
+            print(f"\n=== TURN {turn + 1}/{self.max_turns} ===")
 
             try:
                 # Call Claude with tools
@@ -387,10 +251,15 @@ class GameAgent:
                         )
                     else:
                         # LLM thinks it's done but build didn't succeed
-                        # Ask it to try again
+                        # Convert response.content to proper format
+                        end_content = []
+                        for block in response.content:
+                            if block.type == "text":
+                                end_content.append({"type": "text", "text": block.text})
+                        
                         messages.append({
                             "role": "assistant",
-                            "content": response.content
+                            "content": end_content if end_content else [{"type": "text", "text": "Done."}]
                         })
                         messages.append({
                             "role": "user",
@@ -418,7 +287,11 @@ class GameAgent:
                         
                         # Execute the tool
                         logger.info(f"Executing tool: {block.name}")
+                        print(f"  [TOOL] {block.name}({list(block.input.keys()) if block.input else ''})")
                         result = await executor.execute(block.name, block.input)
+                        # Show truncated result
+                        result_preview = result[:150].replace('\n', ' ') if len(result) > 150 else result.replace('\n', ' ')
+                        print(f"  [RESULT] {result_preview}...")
                         
                         tool_results.append({
                             "type": "tool_result",

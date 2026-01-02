@@ -267,28 +267,31 @@
 
   /**
    * Initialize the invariant checker
-   * Waits for game to be ready, then runs periodic checks
+   * Waits for canvas to be ready, then runs periodic checks
    */
   function init() {
-    // Wait for Phaser game to initialize
+    // Wait for canvas to appear (more reliable than window.game)
     let attempts = 0;
     const maxAttempts = 50; // 5 seconds max wait
     
-    const waitForGame = setInterval(() => {
+    const waitForCanvas = setInterval(() => {
       attempts++;
       
-      if (window.game && window.game.scene) {
-        clearInterval(waitForGame);
-        console.log('[INVARIANT_CHECKER] Game detected, starting checks...');
+      const canvas = document.querySelector('canvas');
+      if (canvas && canvas.width > 0 && canvas.height > 0) {
+        clearInterval(waitForCanvas);
+        console.log('[INVARIANT_CHECKER] Canvas detected, starting checks...');
         
-        // Run initial check
+        // Run initial check after a brief delay for game to stabilize
         setTimeout(runAllChecks, 500);
         
         // Run periodic checks every second
         setInterval(runAllChecks, 1000);
       } else if (attempts >= maxAttempts) {
-        clearInterval(waitForGame);
-        logError('GAME_INIT_TIMEOUT', 'Phaser game did not initialize within 5 seconds');
+        clearInterval(waitForCanvas);
+        // Canvas check will catch this - no need for separate timeout error
+        console.warn('[INVARIANT_CHECKER] Canvas not found within 5 seconds, running checks anyway...');
+        runAllChecks();
       }
     }, 100);
   }
