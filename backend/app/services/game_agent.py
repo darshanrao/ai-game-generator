@@ -27,8 +27,36 @@ class AgentResult:
 # Tool definitions for Anthropic API
 TOOLS = [
     {
+        "name": "write_files",
+        "description": "Write multiple files at once. Files are automatically placed in src/ directory. PREFERRED for creating new games.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "files": {
+                    "type": "array",
+                    "description": "List of files to write",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "description": "File path (auto-placed in src/). Use: 'main.ts', 'scenes/GameScene.ts', 'objects/Player.ts'"
+                            },
+                            "content": {
+                                "type": "string",
+                                "description": "Full file content"
+                            }
+                        },
+                        "required": ["path", "content"]
+                    }
+                }
+            },
+            "required": ["files"]
+        }
+    },
+    {
         "name": "get_phaser_docs",
-        "description": "Search Phaser 3 documentation for code examples and best practices. Use this BEFORE writing code for: collision/overlap handling, physics bodies, scene transitions, input handling, collectibles, or any unfamiliar Phaser API. This helps prevent runtime bugs.",
+        "description": "Search Phaser 3 documentation for code examples and best practices. Use this when stuck on how to implement a specific Phaser feature or when you encounter unexpected errors.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -42,13 +70,13 @@ TOOLS = [
     },
     {
         "name": "write_file",
-        "description": "Write TypeScript code to a file in the game project. Creates parent directories if needed. Use this to create or update game code files.",
+        "description": "Write a single TypeScript file. Files are automatically placed in src/ directory. Use for fixes/updates.",
         "input_schema": {
             "type": "object",
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Relative path to the file (e.g., 'src/main.ts', 'src/scenes/GameScene.ts', 'src/objects/Player.ts')"
+                    "description": "File path (auto-placed in src/). Use: 'main.ts', 'scenes/GameScene.ts', 'objects/Player.ts'"
                 },
                 "content": {
                     "type": "string",
@@ -121,22 +149,31 @@ SYSTEM_PROMPT = """You are a Phaser 3 game developer agent. You create TypeScrip
 - ALWAYS add `import Phaser from 'phaser';` in every file that uses Phaser classes
 
 ## Tools
-- get_phaser_docs(query): Search Phaser 3 documentation - USE THIS for any unfamiliar API
-- write_file(path, content): Create/update a TypeScript file
+- write_files(files): Create multiple files at once (PREFERRED for new games)
+- write_file(path, content): Create/update a single file (for fixes)
 - read_file(path): Read file contents
 - list_directory(path): See directory structure
 - run_build(): Compile TypeScript and check for errors
 - run_playtest(duration): Test game in headless browser for runtime errors
+- get_phaser_docs(query): Search Phaser 3 documentation (only if stuck)
 
-## Workflow (Follow This Order)
-1. ANALYZE the game type briefly (platformer, puzzle, etc.)
-2. WRITE code files immediately - main.ts, then scene files, then objects if needed
-3. RUN run_build() to check for errors
-4. FIX any errors and rebuild
-5. RUN run_playtest() after build succeeds
-6. FIX runtime errors if any, then rebuild and retest
+## Workflow
+1. PLAN: Before writing code, think through:
+   - What files do I need? (scenes, objects, utilities)
+   - What depends on what? (imports between files)
+   - What order makes sense? (dependencies first)
 
-IMPORTANT: Do NOT call get_phaser_docs() unless you encounter a specific error you don't understand. Write code first, look up docs only if stuck.
+2. IMPLEMENT: Use write_files() to create all files at once
+   - This ensures consistency across files
+   - Include main.ts, all scenes, all objects in one call
+
+3. BUILD: Run run_build() to check for errors
+
+4. FIX: If errors, read the problematic file, fix it, rebuild
+
+5. TEST: Run run_playtest() after build succeeds
+
+6. ITERATE: Fix runtime errors if any, then rebuild and retest
 
 ## Universal Principles
 
@@ -157,11 +194,6 @@ Use get_phaser_docs() ONLY when:
 - The playtest shows unexpected behavior
 
 Do NOT call docs proactively - write code first, look up docs only if needed.
-
-## Avoid
-- Hardcoding game config values without considering the game type
-- Writing code for unfamiliar Phaser APIs without checking docs first
-- Ignoring playtest errors - they indicate real runtime bugs
 
 When done, describe what you created.
 """
@@ -220,7 +252,7 @@ class GameAgent:
 
         # Initialize conversation
         messages: List[Dict[str, Any]] = [
-            {"role": "user", "content": f"Create this game: {prompt}\n\nWrite the code files first, then run_build() to check for errors. Only use get_phaser_docs() if you get stuck on something."}
+            {"role": "user", "content": f"Create this game: {prompt}\n\nPlan your file structure first, then use write_files() to create all files at once. Then run_build() to verify."}
         ]
 
         for turn in range(self.max_turns):

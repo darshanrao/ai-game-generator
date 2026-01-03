@@ -41,7 +41,9 @@ class ToolExecutor:
         Returns:
             String result of the tool execution
         """
-        if tool_name == "write_file":
+        if tool_name == "write_files":
+            return self._write_files(tool_input["files"])
+        elif tool_name == "write_file":
             return self._write_file(tool_input["path"], tool_input["content"])
         elif tool_name == "read_file":
             return self._read_file(tool_input["path"])
@@ -57,27 +59,78 @@ class ToolExecutor:
         else:
             return f"Unknown tool: {tool_name}"
 
+    def _normalize_path(self, path: str) -> str:
+        """
+        Normalize path to ensure it's inside src/ directory.
+        Auto-prepends 'src/' if not already present.
+        """
+        # Remove leading slashes
+        path = path.lstrip('/')
+        
+        # If path doesn't start with src/, prepend it
+        if not path.startswith('src/'):
+            path = f"src/{path}"
+        
+        return path
+
     def _write_file(self, path: str, content: str) -> str:
         """
         Write content to a file in the game directory.
+        Paths are automatically placed inside src/ directory.
 
         Args:
-            path: Relative path to the file (e.g., 'src/game.ts')
+            path: Relative path to the file (e.g., 'main.ts', 'scenes/GameScene.ts')
             content: Content to write
 
         Returns:
             Success message or error
         """
         try:
-            file_path = self.game_path / path
+            # Normalize path to ensure it's in src/
+            normalized_path = self._normalize_path(path)
+            file_path = self.game_path / normalized_path
             file_path.parent.mkdir(parents=True, exist_ok=True)
             file_path.write_text(content, encoding='utf-8')
             
-            logger.info(f"Wrote {len(content)} characters to {path}")
-            return f"Successfully wrote {len(content)} characters to {path}"
+            logger.info(f"Wrote {len(content)} characters to {normalized_path}")
+            return f"Successfully wrote {len(content)} characters to {normalized_path}"
         except Exception as e:
             logger.error(f"Failed to write file {path}: {e}")
             return f"Error writing file: {str(e)}"
+
+    def _write_files(self, files: List[Dict[str, str]]) -> str:
+        """
+        Write multiple files at once.
+
+        Args:
+            files: List of dicts with 'path' and 'content' keys
+
+        Returns:
+            Summary of files written
+        """
+        results = []
+        success_count = 0
+        error_count = 0
+        
+        for file_info in files:
+            path = file_info["path"]
+            content = file_info["content"]
+            result = self._write_file(path, content)
+            
+            if result.startswith("Successfully"):
+                success_count += 1
+                results.append(f"  ✓ {path} ({len(content)} chars)")
+            else:
+                error_count += 1
+                results.append(f"  ✗ {path}: {result}")
+        
+        summary = f"Wrote {success_count} files"
+        if error_count > 0:
+            summary += f" ({error_count} errors)"
+        summary += ":\n" + "\n".join(results)
+        
+        logger.info(f"Batch write: {success_count} success, {error_count} errors")
+        return summary
 
     def _read_file(self, path: str) -> str:
         """

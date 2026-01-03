@@ -73,7 +73,7 @@ async def generate_game(request: GenerateGameRequest, req: Request):
         agent = GameAgent(
             api_key=api_key,
             context7_api_key=context7_api_key,
-            max_turns=15  # Increased for doc lookups + multi-file
+            max_turns=30  # Increased for complex games
         )
         result = await agent.run(request.prompt, game_path)
 
