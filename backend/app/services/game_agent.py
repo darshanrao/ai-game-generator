@@ -3,6 +3,7 @@ Game generation agent using Anthropic Tool Use API.
 The LLM controls the flow by calling tools and seeing results.
 Supports multi-file game generation with scenes, objects, and utilities.
 Includes Context7 integration for Phaser 3 documentation lookup.
+Supports session-based conversations for human-in-the-loop feedback.
 """
 import logging
 from pathlib import Path
@@ -11,6 +12,7 @@ from dataclasses import dataclass
 from anthropic import Anthropic
 
 from .tool_executor import ToolExecutor
+from .session_store import Session
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +24,7 @@ class AgentResult:
     turns: int
     game_url: Optional[str] = None
     error: Optional[str] = None
+    assistant_message: Optional[str] = None  # Summary for chat history
 
 
 # Tool definitions for Anthropic API
@@ -175,6 +178,15 @@ SYSTEM_PROMPT = """You are a Phaser 3 game developer agent. You create TypeScrip
 
 6. ITERATE: Fix runtime errors if any, then rebuild and retest
 
+## For Refinements/Fixes
+When the user provides feedback about an existing game:
+1. First, use list_directory('src') to see the current file structure
+2. Use read_file() to examine the relevant code
+3. Identify what needs to change
+4. Use write_file() to update specific files (don't rewrite everything)
+5. Run run_build() to verify
+6. Run run_playtest() to test
+
 ## Universal Principles
 
 ### State Management
@@ -195,7 +207,7 @@ Use get_phaser_docs() ONLY when:
 
 Do NOT call docs proactively - write code first, look up docs only if needed.
 
-When done, describe what you created.
+When done, provide a brief summary of what you created or changed.
 """
 
 
@@ -204,11 +216,13 @@ class GameAgent:
     Agent that generates Phaser 3 games using Anthropic Tool Use.
     
     The agent:
-    1. Receives a game description
-    2. Looks up relevant Phaser documentation
-    3. Creates multiple files (scenes, objects, main.ts)
+    1. Receives a game description or feedback
+    2. Looks up relevant Phaser documentation (if needed)
+    3. Creates/modifies files (scenes, objects, main.ts)
     4. Runs build to check for errors
     5. Fixes errors and retries until success
+    
+    Supports session-based conversations for iterative refinement.
     """
 
     def __init__(self, api_key: str, context7_api_key: Optional[str] = None, max_turns: int = 15):
@@ -227,35 +241,56 @@ class GameAgent:
         self.context7_api_key = context7_api_key
         self.max_turns = max_turns
 
-    async def run(self, prompt: str, game_path: Path) -> AgentResult:
+    async def run(self, message: str, session: Session) -> AgentResult:
         """
-        Run the agent to generate a game.
+        Run the agent with session context.
 
         Args:
-            prompt: User's game description
-            game_path: Path to the game directory (with template already copied)
+            message: User's message (initial prompt or feedback)
+            session: Session containing conversation history
 
         Returns:
             AgentResult with success status and game URL
         """
+        game_path = session.get_game_path()
+        
         # Initialize tool executor for this game (with Context7 API key)
         executor = ToolExecutor(game_path, context7_api_key=self.context7_api_key)
         
-        # Run npm install first
-        install_success = await executor.run_install()
-        if not install_success:
-            return AgentResult(
-                success=False,
-                turns=0,
-                error="Failed to install npm dependencies"
-            )
-
-        # Initialize conversation
-        messages: List[Dict[str, Any]] = [
-            {"role": "user", "content": f"Create this game: {prompt}\n\nPlan your file structure first, then use write_files() to create all files at once. Then run_build() to verify."}
-        ]
+        # Run npm install only if not already done
+        if not session.npm_installed:
+            install_success = await executor.run_install()
+            if not install_success:
+                return AgentResult(
+                    success=False,
+                    turns=0,
+                    error="Failed to install npm dependencies",
+                    assistant_message="Failed to install npm dependencies."
+                )
+            session.npm_installed = True
+        
+        # Determine if this is a new game or refinement
+        is_new_game = len(session.messages) == 0
+        
+        # Prepare user message based on context
+        if is_new_game:
+            user_content = f"Create this game: {message}\n\nPlan your file structure first, then use write_files() to create all files at once. Then run_build() to verify."
+            session.original_prompt = message
+        else:
+            user_content = f"User feedback: {message}\n\nFirst, examine the current code structure using list_directory('src') and read_file() to understand what exists. Then make targeted fixes to address the feedback. Run run_build() after changes."
+        
+        # Add user message to session
+        session.add_user_message(message)
+        
+        # Use session messages for conversation (append new user message in Anthropic format)
+        messages = session.messages.copy()
+        messages.append({"role": "user", "content": user_content})
+        
+        last_assistant_text = ""
+        turns_used = 0
 
         for turn in range(self.max_turns):
+            turns_used = turn + 1
             logger.info(f"Agent turn {turn + 1}/{self.max_turns}")
             print(f"\n=== TURN {turn + 1}/{self.max_turns} ===")
 
@@ -271,15 +306,28 @@ class GameAgent:
 
                 logger.info(f"Response stop_reason: {response.stop_reason}")
 
+                # Extract text from response for chat history
+                for block in response.content:
+                    if block.type == "text":
+                        last_assistant_text = block.text
+
                 # Check if LLM is done (no tool calls)
                 if response.stop_reason == "end_turn":
                     # LLM finished - check if build was successful
                     if executor.last_build_success:
                         logger.info(f"Agent completed successfully in {turn + 1} turns")
+                        
+                        # Add assistant summary to session
+                        session.add_assistant_message(last_assistant_text or "Game updated successfully.")
+                        
+                        # Save the Anthropic messages back to session
+                        session.messages = messages
+                        
                         return AgentResult(
                             success=True,
                             turns=turn + 1,
-                            game_url=f"/games/{game_path.name}/dist/index.html"
+                            game_url=f"/games/{game_path.name}/dist/index.html",
+                            assistant_message=last_assistant_text or "Game updated successfully."
                         )
                     else:
                         # LLM thinks it's done but build didn't succeed
@@ -345,16 +393,22 @@ class GameAgent:
 
             except Exception as e:
                 logger.error(f"Agent error on turn {turn + 1}: {e}")
+                session.add_assistant_message(f"Error: {str(e)}")
+                session.messages = messages
                 return AgentResult(
                     success=False,
                     turns=turn + 1,
-                    error=str(e)
+                    error=str(e),
+                    assistant_message=f"An error occurred: {str(e)}"
                 )
 
         # Max turns reached
         logger.warning(f"Agent reached max turns ({self.max_turns}) without success")
+        session.add_assistant_message(f"Reached maximum turns ({self.max_turns}) without completing successfully.")
+        session.messages = messages
         return AgentResult(
             success=False,
             turns=self.max_turns,
-            error=f"Max turns ({self.max_turns}) reached without successful build"
+            error=f"Max turns ({self.max_turns}) reached without successful build",
+            assistant_message=f"Reached maximum turns ({self.max_turns}). The game may be partially complete."
         )

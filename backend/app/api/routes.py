@@ -4,23 +4,50 @@ API routes for the game generator.
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 from typing import Optional, List
+from datetime import datetime
 import logging
 import os
 
 from app.services.game_agent import GameAgent
+from app.services.session_store import ChatMessage
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
 
+# ============== Request/Response Models ==============
+
+class ChatRequest(BaseModel):
+    """Request model for chat endpoint (unified for create and refine)"""
+    message: str
+    game_id: Optional[str] = None  # None = new game, provided = continue conversation
+
+
+class ChatMessageResponse(BaseModel):
+    """Message format for frontend display"""
+    role: str  # "user" | "assistant"
+    content: str
+    timestamp: str
+
+
+class ChatResponse(BaseModel):
+    """Response model for chat endpoint"""
+    game_id: str
+    game_url: Optional[str]
+    status: str  # "success" | "failed" | "generating"
+    messages: List[ChatMessageResponse]
+    turns: Optional[int] = None
+
+
+# Legacy models for backwards compatibility
 class GenerateGameRequest(BaseModel):
-    """Request model for game generation"""
+    """Request model for game generation (deprecated - use /chat)"""
     prompt: str
     game_id: Optional[str] = None
 
 
 class GenerateGameResponse(BaseModel):
-    """Response model for game generation"""
+    """Response model for game generation (deprecated - use /chat)"""
     game_id: str
     status: str
     message: str
@@ -36,19 +63,21 @@ class GameStatusResponse(BaseModel):
     game_url: Optional[str] = None
 
 
-@router.post("/generate", response_model=GenerateGameResponse)
-async def generate_game(request: GenerateGameRequest, req: Request):
-    """
-    Generate a new game from a text prompt using the AI agent.
+# ============== Chat Endpoint (Primary) ==============
 
-    The agent will:
-    1. Look up Phaser documentation for best practices
-    2. Write game code
-    3. Run build
-    4. Fix any errors and retry
-    5. Return when build succeeds
+@router.post("/chat", response_model=ChatResponse)
+async def chat(request: ChatRequest, req: Request):
+    """
+    Unified chat endpoint for game generation and refinement.
+    
+    - If game_id is None: Creates a new game
+    - If game_id is provided: Continues conversation for existing game
+    
+    This enables human-in-the-loop feedback where users can iteratively
+    refine their games through natural conversation.
     """
     file_manager = req.app.state.file_manager
+    session_store = req.app.state.session_store
     api_key = os.getenv("ANTHROPIC_API_KEY")
     context7_api_key = os.getenv("CONTEXT7_API_KEY")
 
@@ -58,26 +87,103 @@ async def generate_game(request: GenerateGameRequest, req: Request):
             detail="AI generator not initialized. Check ANTHROPIC_API_KEY."
         )
 
-    # Log if Context7 is configured
-    if context7_api_key:
-        logger.info("Context7 documentation service enabled")
-    else:
-        logger.warning("Context7 API key not configured - documentation lookup disabled")
-
     try:
-        # Step 1: Create game directory by copying template
-        game_id, game_path = file_manager.create_game_directory(request.game_id)
-        logger.info(f"Created game directory for {game_id}")
+        if request.game_id:
+            # Continue existing conversation
+            session = session_store.load(request.game_id)
+            if not session:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Game session not found: {request.game_id}"
+                )
+            game_id = request.game_id
+            logger.info(f"Continuing session for game {game_id}")
+        else:
+            # Create new game + session
+            game_id, game_path = file_manager.create_game_directory()
+            session = session_store.create(game_id, game_path)
+            logger.info(f"Created new game session: {game_id}")
 
-        # Step 2: Run the agent (with Context7 API key if available)
+        # Run the agent with session
         agent = GameAgent(
             api_key=api_key,
             context7_api_key=context7_api_key,
-            max_turns=30  # Increased for complex games
+            max_turns=30
         )
-        result = await agent.run(request.prompt, game_path)
+        result = await agent.run(request.message, session)
+        
+        # Save updated session
+        session_store.save(session)
 
-        # Step 3: Return result
+        # Convert chat history to response format
+        messages = [
+            ChatMessageResponse(
+                role=msg.role,
+                content=msg.content,
+                timestamp=msg.timestamp
+            ) if isinstance(msg, ChatMessage) else ChatMessageResponse(
+                role=msg["role"],
+                content=msg["content"],
+                timestamp=msg["timestamp"]
+            )
+            for msg in session.chat_history
+        ]
+
+        return ChatResponse(
+            game_id=game_id,
+            game_url=result.game_url,
+            status="success" if result.success else "failed",
+            messages=messages,
+            turns=result.turns
+        )
+
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Chat error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Chat error: {str(e)}")
+
+
+# ============== Legacy Generate Endpoint (Deprecated) ==============
+
+@router.post("/generate", response_model=GenerateGameResponse)
+async def generate_game(request: GenerateGameRequest, req: Request):
+    """
+    Generate a new game from a text prompt using the AI agent.
+    
+    DEPRECATED: Use POST /chat instead for new games and refinements.
+    This endpoint is maintained for backwards compatibility.
+    """
+    file_manager = req.app.state.file_manager
+    session_store = req.app.state.session_store
+    api_key = os.getenv("ANTHROPIC_API_KEY")
+    context7_api_key = os.getenv("CONTEXT7_API_KEY")
+
+    if not api_key:
+        raise HTTPException(
+            status_code=500,
+            detail="AI generator not initialized. Check ANTHROPIC_API_KEY."
+        )
+
+    try:
+        # Create game directory and session
+        game_id, game_path = file_manager.create_game_directory(request.game_id)
+        session = session_store.create(game_id, game_path)
+        logger.info(f"Created game directory for {game_id}")
+
+        # Run the agent with session
+        agent = GameAgent(
+            api_key=api_key,
+            context7_api_key=context7_api_key,
+            max_turns=30
+        )
+        result = await agent.run(request.prompt, session)
+        
+        # Save session
+        session_store.save(session)
+
         if result.success:
             return GenerateGameResponse(
                 game_id=game_id,
@@ -101,6 +207,8 @@ async def generate_game(request: GenerateGameRequest, req: Request):
         logger.error(f"Failed to generate game: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Failed to generate game: {str(e)}")
 
+
+# ============== Game Management Endpoints ==============
 
 @router.get("/game/{game_id}/status", response_model=GameStatusResponse)
 async def get_game_status(game_id: str, req: Request):
@@ -130,6 +238,29 @@ async def get_game_status(game_id: str, req: Request):
     )
 
 
+@router.get("/game/{game_id}/messages", response_model=List[ChatMessageResponse])
+async def get_game_messages(game_id: str, req: Request):
+    """Get chat history for a game"""
+    session_store = req.app.state.session_store
+    
+    session = session_store.load(game_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Game session not found")
+    
+    return [
+        ChatMessageResponse(
+            role=msg.role,
+            content=msg.content,
+            timestamp=msg.timestamp
+        ) if isinstance(msg, ChatMessage) else ChatMessageResponse(
+            role=msg["role"],
+            content=msg["content"],
+            timestamp=msg["timestamp"]
+        )
+        for msg in session.chat_history
+    ]
+
+
 @router.get("/games", response_model=List[str])
 async def list_games(req: Request):
     """List all generated games"""
@@ -141,10 +272,15 @@ async def list_games(req: Request):
 async def delete_game(game_id: str, req: Request):
     """Delete a generated game"""
     file_manager = req.app.state.file_manager
+    session_store = req.app.state.session_store
 
     if not file_manager.game_exists(game_id):
         raise HTTPException(status_code=404, detail="Game not found")
 
+    # Delete session
+    session_store.delete(game_id)
+    
+    # Delete game files
     success = file_manager.delete_game(game_id)
 
     if not success:

@@ -3,58 +3,98 @@
 import { useState, useCallback } from 'react';
 import ChatPanel from '@/components/ChatPanel';
 import GamePreview from '@/components/GamePreview';
-import { generateGame, getGameUrl, APIError } from '@/lib/api';
+import { sendMessage, getGameUrl, APIError, ChatMessage } from '@/lib/api';
 
-type Status = 'idle' | 'generating' | 'success' | 'error';
+interface GameSession {
+  gameId: string | null;
+  gameUrl: string | null;
+  messages: ChatMessage[];
+  status: 'idle' | 'generating' | 'ready' | 'error';
+}
 
 export default function Home() {
-  const [status, setStatus] = useState<Status>('idle');
-  const [message, setMessage] = useState<string>('');
-  const [gameUrl, setGameUrl] = useState<string | null>(null);
+  const [session, setSession] = useState<GameSession>({
+    gameId: null,
+    gameUrl: null,
+    messages: [],
+    status: 'idle'
+  });
   const [refreshKey, setRefreshKey] = useState(0);
 
-  const handleSubmit = useCallback(async (prompt: string) => {
-    setStatus('generating');
-    setMessage('');
-    setGameUrl(null);
+  const handleSubmit = useCallback(async (message: string) => {
+    // Add optimistic user message to UI
+    const userMessage: ChatMessage = {
+      role: 'user',
+      content: message,
+      timestamp: new Date().toISOString()
+    };
+
+    setSession(prev => ({
+      ...prev,
+      status: 'generating',
+      messages: [...prev.messages, userMessage]
+    }));
 
     try {
-      const response = await generateGame(prompt);
+      const response = await sendMessage(message, session.gameId ?? undefined);
 
-      if (response.status === 'success' && response.game_url) {
-        setStatus('success');
-        setMessage(response.message);
-        setGameUrl(getGameUrl(response.game_url));
-      } else {
-        setStatus('error');
-        setMessage(response.message || 'Failed to generate game');
-      }
+      setSession(prev => ({
+        gameId: response.game_id,
+        gameUrl: response.game_url ? getGameUrl(response.game_url) : null,
+        messages: response.messages, // Use server's authoritative message list
+        status: response.status === 'success' ? 'ready' : 'error'
+      }));
+      
+      // Reset refresh key to reload iframe with new build
+      setRefreshKey(0);
     } catch (error) {
-      setStatus('error');
-      if (error instanceof APIError) {
-        setMessage(error.message);
-      } else {
-        setMessage('An unexpected error occurred. Please try again.');
-      }
+      const errorMessage = error instanceof APIError 
+        ? error.message 
+        : 'An unexpected error occurred. Please try again.';
+
+      // Add error message to chat
+      const errorChatMessage: ChatMessage = {
+        role: 'assistant',
+        content: `Error: ${errorMessage}`,
+        timestamp: new Date().toISOString()
+      };
+
+      setSession(prev => ({
+        ...prev,
+        status: 'error',
+        messages: [...prev.messages, errorChatMessage]
+      }));
     }
-  }, []);
+  }, [session.gameId]);
 
   const handleRefresh = useCallback(() => {
-    setRefreshKey((prev) => prev + 1);
+    setRefreshKey(prev => prev + 1);
+  }, []);
+
+  const handleNewGame = useCallback(() => {
+    setSession({
+      gameId: null,
+      gameUrl: null,
+      messages: [],
+      status: 'idle'
+    });
+    setRefreshKey(0);
   }, []);
 
   // Add refresh key to gameUrl to force iframe reload
-  const gameUrlWithRefresh = gameUrl ? `${gameUrl}?refresh=${refreshKey}` : null;
+  const gameUrlWithRefresh = session.gameUrl 
+    ? `${session.gameUrl}?refresh=${refreshKey}` 
+    : null;
 
   return (
     <div className="h-screen flex overflow-hidden">
       {/* Left Panel - Chat */}
       <div className="w-[400px] min-w-[350px] max-w-[450px] flex-shrink-0">
         <ChatPanel
+          messages={session.messages}
           onSubmit={handleSubmit}
-          isLoading={status === 'generating'}
-          status={status}
-          message={message}
+          isLoading={session.status === 'generating'}
+          onNewGame={handleNewGame}
         />
       </div>
 
@@ -62,8 +102,8 @@ export default function Home() {
       <div className="flex-1 min-w-0">
         <GamePreview
           gameUrl={gameUrlWithRefresh}
-          isLoading={status === 'generating'}
-          onRefresh={gameUrl ? handleRefresh : undefined}
+          isLoading={session.status === 'generating'}
+          onRefresh={session.gameUrl ? handleRefresh : undefined}
         />
       </div>
     </div>

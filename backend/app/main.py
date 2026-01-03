@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 
 from app.api import routes
 from app.services.file_manager import FileManager
+from app.services.session_store import SessionStore
 
 # Load environment variables
 load_dotenv()
@@ -17,8 +18,8 @@ load_dotenv()
 # Initialize FastAPI app
 app = FastAPI(
     title="AI Game Generator",
-    description="Generate Phaser 3 games using Claude AI with agentic tool use",
-    version="2.0.0"
+    description="Generate Phaser 3 games using Claude AI with agentic tool use and human-in-the-loop feedback",
+    version="3.0.0"
 )
 
 # CORS configuration
@@ -41,9 +42,14 @@ file_manager = FileManager(
     generated_games_dir=GENERATED_GAMES_DIR
 )
 
+session_store = SessionStore(
+    generated_games_dir=GENERATED_GAMES_DIR
+)
+
 # Store services in app state for access in routes
 # Note: GameAgent is created per-request in routes.py with the API key
 app.state.file_manager = file_manager
+app.state.session_store = session_store
 
 # Mount static files for serving generated games
 generated_games_path = Path(GENERATED_GAMES_DIR).resolve()
@@ -63,9 +69,14 @@ async def root():
     """Root endpoint"""
     return {
         "message": "AI Game Generator API",
-        "version": "2.0.0",
+        "version": "3.0.0",
         "docs": "/docs",
-        "description": "Agentic game generator using Claude Tool Use"
+        "description": "Agentic game generator with human-in-the-loop feedback",
+        "endpoints": {
+            "chat": "POST /api/chat - Create or refine games via conversation",
+            "generate": "POST /api/generate - Legacy endpoint (deprecated)",
+            "games": "GET /api/games - List all games"
+        }
     }
 
 
@@ -73,11 +84,13 @@ async def root():
 async def health_check():
     """Health check endpoint"""
     api_key_set = bool(os.getenv("ANTHROPIC_API_KEY"))
+    context7_key_set = bool(os.getenv("CONTEXT7_API_KEY"))
     return {
         "status": "healthy",
         "template_exists": Path(TEMPLATE_DIR).exists(),
         "generated_games_dir_exists": Path(GENERATED_GAMES_DIR).exists(),
-        "api_key_configured": api_key_set
+        "api_key_configured": api_key_set,
+        "context7_configured": context7_key_set
     }
 
 
