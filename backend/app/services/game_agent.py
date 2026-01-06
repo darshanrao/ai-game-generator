@@ -73,7 +73,7 @@ TOOLS = [
     },
     {
         "name": "write_file",
-        "description": "Write a single TypeScript file. Files are automatically placed in src/ directory. Use for fixes/updates.",
+        "description": "Write a single TypeScript file. Files are automatically placed in src/ directory. Use for creating new files or complete rewrites.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -87,6 +87,24 @@ TOOLS = [
                 }
             },
             "required": ["path", "content"]
+        }
+    },
+    {
+        "name": "diff_edit",
+        "description": "Apply surgical edits to a file using SEARCH/REPLACE blocks. Can apply multiple changes in ONE call - more efficient than multiple single edits. Each SEARCH block must match exactly. Format:\n\n<<<<<<< SEARCH\nold code to find\n=======\nnew code to replace with\n>>>>>>> REPLACE\n\nYou can include multiple SEARCH/REPLACE blocks in a single diff.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "File path (e.g., 'src/scenes/GameScene.ts')"
+                },
+                "diff": {
+                    "type": "string",
+                    "description": "One or more SEARCH/REPLACE blocks. Each block finds exact text and replaces it."
+                }
+            },
+            "required": ["path", "diff"]
         }
     },
     {

@@ -60,6 +60,11 @@ class ToolExecutor:
             return self._write_files(tool_input["files"])
         elif tool_name == "write_file":
             return self._write_file(tool_input["path"], tool_input["content"])
+        elif tool_name == "diff_edit":
+            return self._diff_edit(
+                tool_input["path"],
+                tool_input["diff"]
+            )
         elif tool_name == "read_file":
             return self._read_file(tool_input["path"])
         elif tool_name == "list_files_recursive":
@@ -158,6 +163,81 @@ class ToolExecutor:
         
         logger.info(f"Batch write: {success_count} success, {error_count} errors")
         return summary
+
+    def _diff_edit(self, path: str, diff: str) -> str:
+        """
+        Apply surgical edits to a file using SEARCH/REPLACE blocks.
+        Can apply multiple changes in one call - more efficient than multiple single edits.
+        
+        Args:
+            path: Relative path to the file (e.g., 'src/scenes/GameScene.ts')
+            diff: One or more SEARCH/REPLACE blocks in the format:
+                  <<<<<<< SEARCH
+                  old code
+                  =======
+                  new code
+                  >>>>>>> REPLACE
+            
+        Returns:
+            Summary of changes applied or error messages
+        """
+        try:
+            # Normalize path to ensure it's in src/
+            normalized_path = self._normalize_path(path)
+            file_path = self.game_path / normalized_path
+            
+            if not file_path.exists():
+                return f"Error: File '{normalized_path}' not found"
+            
+            content = file_path.read_text(encoding='utf-8')
+            
+            # Parse SEARCH/REPLACE blocks
+            # Pattern matches: <<<<<<< SEARCH\n...\n=======\n...\n>>>>>>> REPLACE
+            pattern = r'<<<<<<< SEARCH\n(.*?)\n=======\n(.*?)\n>>>>>>> REPLACE'
+            blocks = re.findall(pattern, diff, re.DOTALL)
+            
+            if not blocks:
+                return f"Error: No valid SEARCH/REPLACE blocks found. Use format:\n<<<<<<< SEARCH\nold code\n=======\nnew code\n>>>>>>> REPLACE"
+            
+            # Apply each replacement
+            results = []
+            success_count = 0
+            failed_count = 0
+            
+            for i, (old_str, new_str) in enumerate(blocks, 1):
+                if old_str in content:
+                    # Check for multiple occurrences
+                    count = content.count(old_str)
+                    if count > 1:
+                        results.append(f"Block {i}: SKIPPED - Found {count} matches, need unique match")
+                        failed_count += 1
+                    else:
+                        content = content.replace(old_str, new_str, 1)
+                        old_lines = len(old_str.split('\n'))
+                        new_lines = len(new_str.split('\n'))
+                        results.append(f"Block {i}: OK ({old_lines} → {new_lines} lines)")
+                        success_count += 1
+                else:
+                    # Try to help debug - find similar content
+                    first_line = old_str.strip().split('\n')[0].strip()[:50]
+                    results.append(f"Block {i}: FAILED - No match for '{first_line}...'")
+                    failed_count += 1
+            
+            # Write updated content if any changes were made
+            if success_count > 0:
+                file_path.write_text(content, encoding='utf-8')
+            
+            # Build summary
+            summary = f"Applied {success_count}/{len(blocks)} changes to {normalized_path}"
+            if results:
+                summary += ":\n" + "\n".join(results)
+            
+            logger.info(f"diff_edit: {success_count} success, {failed_count} failed in {normalized_path}")
+            return summary
+            
+        except Exception as e:
+            logger.error(f"Failed to apply diff edit to {path}: {e}")
+            return f"Error applying diff edit: {str(e)}"
 
     def _read_file(self, path: str) -> str:
         """
