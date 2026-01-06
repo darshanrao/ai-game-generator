@@ -1,12 +1,16 @@
 """
 Tool executor for the game generation agent.
-Handles execution of write_file, read_file, list_directory, run_build, run_playtest, and get_phaser_docs tools.
+Handles execution of write_file, read_file, list_directory, run_build, run_playtest, 
+get_phaser_docs, generate_asset, and prepare_game_assets tools.
 """
 import asyncio
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 import logging
 import httpx
+
+from .asset_generator import AssetGenerator
+from .asset_sub_agent import AssetSubAgent, format_manifest_for_main_agent
 
 logger = logging.getLogger(__name__)
 
@@ -17,16 +21,26 @@ INVARIANT_CHECKER_PATH = Path(__file__).parent.parent / "templates" / "invariant
 class ToolExecutor:
     """Executes tools called by the game generation agent."""
 
-    def __init__(self, game_path: Path, context7_api_key: Optional[str] = None):
+    def __init__(
+        self, 
+        game_path: Path, 
+        context7_api_key: Optional[str] = None,
+        nanobanana_api_key: Optional[str] = None,
+        anthropic_api_key: Optional[str] = None
+    ):
         """
         Initialize the tool executor.
 
         Args:
             game_path: Path to the game directory
             context7_api_key: API key for Context7 documentation service
+            nanobanana_api_key: API key for NanoBanana/Gemini asset generation
+            anthropic_api_key: Anthropic API key for Asset Sub-Agent
         """
         self.game_path = game_path
         self.context7_api_key = context7_api_key
+        self.nanobanana_api_key = nanobanana_api_key
+        self.anthropic_api_key = anthropic_api_key
         self.last_build_success = False
         self.build_output = ""
 
@@ -56,6 +70,10 @@ class ToolExecutor:
             return await self._run_playtest(duration)
         elif tool_name == "get_phaser_docs":
             return await self._get_phaser_docs(tool_input["query"])
+        elif tool_name == "generate_asset":
+            return await self._generate_asset(tool_input["assets"])
+        elif tool_name == "prepare_game_assets":
+            return await self._prepare_game_assets(tool_input)
         else:
             return f"Unknown tool: {tool_name}"
 
@@ -267,6 +285,135 @@ class ToolExecutor:
         except Exception as e:
             logger.error(f"Failed to query Context7: {e}")
             return f"Documentation service error: {str(e)}"
+
+    async def _generate_asset(self, assets: List[Dict[str, Any]]) -> str:
+        """
+        Generate multiple game assets in parallel using NanoBanana API.
+        
+        Args:
+            assets: List of asset definitions with id, prompt, filename, width, height, type
+            
+        Returns:
+            Summary of generated assets with loading instructions
+        """
+        if not self.nanobanana_api_key:
+            logger.warning("NanoBanana API key not configured")
+            return "ERROR: NANOBANANA_API_KEY not configured. Assets cannot be generated."
+        
+        if not assets:
+            return "ERROR: No assets specified"
+        
+        logger.info(f"Generating {len(assets)} assets in parallel...")
+        
+        # Create asset generator
+        generator = AssetGenerator(self.nanobanana_api_key)
+        
+        # Assets are saved to public/assets folder
+        assets_path = self.game_path / "public" / "assets"
+        
+        # Generate all assets in parallel
+        results = await generator.generate_batch(assets, assets_path)
+        
+        # Build response
+        success = [r for r in results if r.get("status") == "success"]
+        failed = [r for r in results if r.get("status") == "error"]
+        
+        lines = [f"Generated {len(success)}/{len(results)} assets:"]
+        
+        for r in success:
+            lines.append(f"  ✓ {r['id']}: assets/{r['filename']} ({r['width']}x{r['height']}px)")
+        
+        for r in failed:
+            lines.append(f"  ✗ {r['id']}: FAILED - {r.get('error', 'Unknown error')}")
+        
+        if success:
+            lines.append("")
+            lines.append("Load in preload():")
+            for r in success:
+                lines.append(f"  this.load.image('{r['id']}', 'assets/{r['filename']}');")
+            lines.append("")
+            lines.append("Use in create():")
+            lines.append("  this.add.sprite(x, y, 'id');  // or this.physics.add.sprite()")
+        
+        if failed:
+            lines.append("")
+            lines.append("Retry failed assets with another generate_asset call if needed.")
+        
+        logger.info(f"Asset generation complete: {len(success)} success, {len(failed)} failed")
+        return "\n".join(lines)
+
+    async def _prepare_game_assets(self, params: Dict[str, Any]) -> str:
+        """
+        Prepare all game assets using the Asset Sub-Agent.
+        
+        This delegates to a specialized sub-agent that handles:
+        - Background generation
+        - Animated sprite sheet generation
+        - Static sprite generation
+        - Asset modification
+        
+        Args:
+            params: {
+                "game_description": "Flappy Bird clone",
+                "asset_requirements": "bird character that flaps, green pipes, sky background",
+                "visual_style": "pixel_art" | "cartoon" | "realistic"
+            }
+            
+        Returns:
+            Asset manifest with paths and loading instructions
+        """
+        if not self.anthropic_api_key:
+            logger.error("Anthropic API key not configured for Asset Sub-Agent")
+            return "ERROR: ANTHROPIC_API_KEY not configured. Cannot use Asset Sub-Agent."
+        
+        if not self.nanobanana_api_key:
+            logger.error("Gemini API key not configured for asset generation")
+            return "ERROR: NANOBANANA_API_KEY (Gemini) not configured. Cannot generate assets."
+        
+        game_description = params.get("game_description", "")
+        asset_requirements = params.get("asset_requirements", "")
+        visual_style = params.get("visual_style", "pixel_art")
+        
+        # Build the request for the sub-agent
+        request = f"{game_description}\n\nNeeded assets: {asset_requirements}"
+        
+        logger.info(f"Starting Asset Sub-Agent for: {game_description[:50]}...")
+        
+        # Create and run the sub-agent
+        sub_agent = AssetSubAgent(
+            anthropic_api_key=self.anthropic_api_key,
+            gemini_api_key=self.nanobanana_api_key,
+            max_turns=5
+        )
+        
+        assets_path = self.game_path / "public" / "assets"
+        
+        try:
+            result = await sub_agent.run(
+                request=request,
+                assets_path=assets_path,
+                visual_style=visual_style
+            )
+            
+            if result.success:
+                # Format the manifest for the main agent
+                manifest_str = format_manifest_for_main_agent(result.manifest)
+                
+                return (
+                    f"Asset Sub-Agent completed in {result.turns} turns.\n\n"
+                    f"{result.summary}\n\n"
+                    f"{manifest_str}"
+                )
+            else:
+                return (
+                    f"Asset Sub-Agent encountered issues (turns: {result.turns}):\n"
+                    f"{result.error or 'Unknown error'}\n\n"
+                    f"Partial results:\n{result.summary}"
+                )
+                
+        except Exception as e:
+            logger.error(f"Asset Sub-Agent error: {e}")
+            return f"ERROR: Asset Sub-Agent failed: {str(e)}"
 
     async def _run_build(self) -> str:
         """

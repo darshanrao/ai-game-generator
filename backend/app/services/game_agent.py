@@ -140,6 +140,74 @@ TOOLS = [
             },
             "required": []
         }
+    },
+    {
+        "name": "generate_asset",
+        "description": "Generate multiple game assets (sprites, backgrounds, tiles) in parallel using AI. Submit ALL needed assets in ONE call - they are generated concurrently. Returns actual dimensions for use in game code. Call this BEFORE writing game code.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "assets": {
+                    "type": "array",
+                    "description": "List of assets to generate in parallel",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {
+                                "type": "string",
+                                "description": "Unique identifier (e.g., 'player', 'enemy', 'background')"
+                            },
+                            "prompt": {
+                                "type": "string",
+                                "description": "Visual description for AI generation (e.g., 'cute yellow cartoon bird side view')"
+                            },
+                            "filename": {
+                                "type": "string",
+                                "description": "Filename to save (e.g., 'bird.png', 'background.png')"
+                            },
+                            "type": {
+                                "type": "string",
+                                "enum": ["sprite", "background", "tile"],
+                                "description": "Asset type: sprite (characters/objects), background (scene bg), tile (repeating)"
+                            },
+                            "width": {
+                                "type": "integer",
+                                "description": "Desired width in pixels (e.g., 64 for sprites, 800 for backgrounds)"
+                            },
+                            "height": {
+                                "type": "integer",
+                                "description": "Desired height in pixels (e.g., 64 for sprites, 600 for backgrounds)"
+                            }
+                        },
+                        "required": ["id", "prompt", "filename", "width", "height"]
+                    }
+                }
+            },
+            "required": ["assets"]
+        }
+    },
+    {
+        "name": "prepare_game_assets",
+        "description": "Use the Asset Sub-Agent to generate all game assets intelligently. Describe the game and what assets you need. The sub-agent will generate backgrounds, animated sprite sheets for characters, and static sprites for obstacles. Returns asset manifest with Phaser loading code. RECOMMENDED for complex games with animated characters.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "game_description": {
+                    "type": "string",
+                    "description": "Brief description of the game (e.g., 'Flappy Bird clone')"
+                },
+                "asset_requirements": {
+                    "type": "string",
+                    "description": "What assets are needed (e.g., 'bird character that flaps wings, green pipes, blue sky background')"
+                },
+                "visual_style": {
+                    "type": "string",
+                    "enum": ["pixel_art", "cartoon", "realistic"],
+                    "description": "Art style for all assets (default: pixel_art)"
+                }
+            },
+            "required": ["game_description", "asset_requirements"]
+        }
     }
 ]
 
@@ -152,31 +220,67 @@ SYSTEM_PROMPT = """You are a Phaser 3 game developer agent. You create TypeScrip
 - ALWAYS add `import Phaser from 'phaser';` in every file that uses Phaser classes
 
 ## Tools
+
+### Asset Generation
+- prepare_game_assets(game_description, asset_requirements, visual_style): 
+  RECOMMENDED for games with animated characters. Uses AI sub-agent to:
+  - Generate animated sprite sheets (characters with walk/flap/attack animations)
+  - Generate backgrounds
+  - Generate static sprites (obstacles, platforms)
+  Returns manifest with Phaser loading code.
+
+- generate_asset(assets): Generate simple static assets in parallel. Use for basic games without animation needs.
+
+### Code Tools  
 - write_files(files): Create multiple files at once (PREFERRED for new games)
 - write_file(path, content): Create/update a single file (for fixes)
 - read_file(path): Read file contents
 - list_directory(path): See directory structure
+
+### Build & Test
 - run_build(): Compile TypeScript and check for errors
 - run_playtest(duration): Test game in headless browser for runtime errors
 - get_phaser_docs(query): Search Phaser 3 documentation (only if stuck)
 
 ## Workflow
-1. PLAN: Before writing code, think through:
+
+1. ASSETS: Use prepare_game_assets() for games with animated characters
+   - Describe the game and what assets you need
+   - Sub-agent will create animated sprite sheets, backgrounds, static sprites
+   - Use the returned manifest code in your Phaser scenes
+
+2. PLAN: Think through your file structure:
    - What files do I need? (scenes, objects, utilities)
    - What depends on what? (imports between files)
-   - What order makes sense? (dependencies first)
 
-2. IMPLEMENT: Use write_files() to create all files at once
-   - This ensures consistency across files
-   - Include main.ts, all scenes, all objects in one call
+3. IMPLEMENT: Use write_files() to create all files at once
+   - Copy the loading code from asset manifest into preload()
+   - Copy animation creation code into create()
+   - Use sprites with this.add.sprite() or this.physics.add.sprite()
+   - Set physics body size to match sprite dimensions
 
-3. BUILD: Run run_build() to check for errors
+4. BUILD: Run run_build() to check for errors
 
-4. FIX: If errors, read the problematic file, fix it, rebuild
+5. FIX: If errors, read the problematic file, fix it, rebuild
 
-5. TEST: Run run_playtest() after build succeeds
+6. TEST: Run run_playtest() after build succeeds
 
-6. ITERATE: Fix runtime errors if any, then rebuild and retest
+## Asset Generation
+Use generate_asset() to create visual assets. Call ONCE with all needed assets:
+
+Example:
+generate_asset({
+  "assets": [
+    {"id": "player", "prompt": "cartoon hero character side view", "filename": "player.png", "type": "sprite", "width": 64, "height": 64},
+    {"id": "enemy", "prompt": "red slime monster", "filename": "enemy.png", "type": "sprite", "width": 48, "height": 48},
+    {"id": "background", "prompt": "blue sky with clouds", "filename": "bg.png", "type": "background", "width": 800, "height": 600}
+  ]
+})
+
+Then in code:
+- preload(): this.load.image('player', 'assets/player.png');
+- create(): this.player = this.physics.add.sprite(100, 300, 'player');
+- Set body size: this.player.body.setSize(60, 60);
 
 ## For Refinements/Fixes
 When the user provides feedback about an existing game:
@@ -225,20 +329,29 @@ class GameAgent:
     Supports session-based conversations for iterative refinement.
     """
 
-    def __init__(self, api_key: str, context7_api_key: Optional[str] = None, max_turns: int = 15):
+    def __init__(
+        self, 
+        api_key: str, 
+        context7_api_key: Optional[str] = None, 
+        nanobanana_api_key: Optional[str] = None,
+        max_turns: int = 15
+    ):
         """
         Initialize the game agent.
 
         Args:
             api_key: Anthropic API key
             context7_api_key: Context7 API key for documentation lookup
+            nanobanana_api_key: NanoBanana/Gemini API key for asset generation
             max_turns: Maximum number of conversation turns (increased for multi-file)
         """
         if not api_key:
             raise ValueError("ANTHROPIC_API_KEY is required")
         
+        self.api_key = api_key  # Store for sub-agent
         self.client = Anthropic(api_key=api_key)
         self.context7_api_key = context7_api_key
+        self.nanobanana_api_key = nanobanana_api_key
         self.max_turns = max_turns
 
     async def run(self, message: str, session: Session) -> AgentResult:
@@ -254,8 +367,13 @@ class GameAgent:
         """
         game_path = session.get_game_path()
         
-        # Initialize tool executor for this game (with Context7 API key)
-        executor = ToolExecutor(game_path, context7_api_key=self.context7_api_key)
+        # Initialize tool executor for this game
+        executor = ToolExecutor(
+            game_path, 
+            context7_api_key=self.context7_api_key,
+            nanobanana_api_key=self.nanobanana_api_key,
+            anthropic_api_key=self.api_key  # For Asset Sub-Agent
+        )
         
         # Run npm install only if not already done
         if not session.npm_installed:

@@ -80,6 +80,7 @@ async def chat(request: ChatRequest, req: Request):
     session_store = req.app.state.session_store
     api_key = os.getenv("ANTHROPIC_API_KEY")
     context7_api_key = os.getenv("CONTEXT7_API_KEY")
+    nanobanana_api_key = os.getenv("NANOBANANA_API_KEY")
 
     if not api_key:
         raise HTTPException(
@@ -108,6 +109,7 @@ async def chat(request: ChatRequest, req: Request):
         agent = GameAgent(
             api_key=api_key,
             context7_api_key=context7_api_key,
+            nanobanana_api_key=nanobanana_api_key,
             max_turns=30
         )
         result = await agent.run(request.message, session)
@@ -160,6 +162,7 @@ async def generate_game(request: GenerateGameRequest, req: Request):
     session_store = req.app.state.session_store
     api_key = os.getenv("ANTHROPIC_API_KEY")
     context7_api_key = os.getenv("CONTEXT7_API_KEY")
+    nanobanana_api_key = os.getenv("NANOBANANA_API_KEY")
 
     if not api_key:
         raise HTTPException(
@@ -177,6 +180,7 @@ async def generate_game(request: GenerateGameRequest, req: Request):
         agent = GameAgent(
             api_key=api_key,
             context7_api_key=context7_api_key,
+            nanobanana_api_key=nanobanana_api_key,
             max_turns=30
         )
         result = await agent.run(request.prompt, session)

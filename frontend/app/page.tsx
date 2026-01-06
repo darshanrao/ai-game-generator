@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useRef } from 'react';
 import ChatPanel from '@/components/ChatPanel';
 import GamePreview from '@/components/GamePreview';
 import { sendMessage, getGameUrl, APIError, ChatMessage } from '@/lib/api';
@@ -20,6 +20,10 @@ export default function Home() {
     status: 'idle'
   });
   const [refreshKey, setRefreshKey] = useState(0);
+  
+  // Use ref to always get current gameId (avoids stale closure)
+  const gameIdRef = useRef<string | null>(null);
+  gameIdRef.current = session.gameId;
 
   const handleSubmit = useCallback(async (message: string) => {
     // Add optimistic user message to UI
@@ -36,7 +40,12 @@ export default function Home() {
     }));
 
     try {
-      const response = await sendMessage(message, session.gameId ?? undefined);
+      // Use ref to get current gameId (not stale from closure)
+      const currentGameId = gameIdRef.current;
+      console.log(`[Chat] Sending message with gameId: ${currentGameId ?? 'NEW GAME'}`);
+      
+      const response = await sendMessage(message, currentGameId ?? undefined);
+      console.log(`[Chat] Response received - gameId: ${response.game_id}, status: ${response.status}`);
 
       setSession(prev => ({
         gameId: response.game_id,
@@ -65,7 +74,7 @@ export default function Home() {
         messages: [...prev.messages, errorChatMessage]
       }));
     }
-  }, [session.gameId]);
+  }, []); // No dependencies needed since we use ref for gameId
 
   const handleRefresh = useCallback(() => {
     setRefreshKey(prev => prev + 1);
