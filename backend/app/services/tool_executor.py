@@ -57,11 +57,11 @@ class ToolExecutor:
             String result of the tool execution
         """
         if tool_name == "write_files":
-            return self._write_files(tool_input["files"])
+            return await self._write_files(tool_input["files"])
         elif tool_name == "write_file":
-            return self._write_file(tool_input["path"], tool_input["content"])
+            return await self._write_file(tool_input["path"], tool_input["content"])
         elif tool_name == "diff_edit":
-            return self._diff_edit(
+            return await self._diff_edit(
                 tool_input["path"],
                 tool_input["diff"]
             )
@@ -105,17 +105,19 @@ class ToolExecutor:
         
         return path
 
-    def _write_file(self, path: str, content: str) -> str:
+    async def _write_file(self, path: str, content: str, run_typecheck: bool = True) -> str:
         """
         Write content to a file in the game directory.
         Paths are automatically placed inside src/ directory.
+        Automatically runs type checking after write.
 
         Args:
             path: Relative path to the file (e.g., 'main.ts', 'scenes/GameScene.ts')
             content: Content to write
+            run_typecheck: Whether to run type checking (default True)
 
         Returns:
-            Success message or error
+            Success message with any type errors detected
         """
         try:
             # Normalize path to ensure it's in src/
@@ -125,33 +127,46 @@ class ToolExecutor:
             file_path.write_text(content, encoding='utf-8')
             
             logger.info(f"Wrote {len(content)} characters to {normalized_path}")
-            return f"Successfully wrote {len(content)} characters to {normalized_path}"
+            result = f"Successfully wrote {len(content)} characters to {normalized_path}"
+            
+            # Auto-run type check if this is a TypeScript file
+            if run_typecheck and normalized_path.endswith('.ts'):
+                type_errors = await self._run_type_check(normalized_path)
+                if type_errors:
+                    result += type_errors
+            
+            return result
         except Exception as e:
             logger.error(f"Failed to write file {path}: {e}")
             return f"Error writing file: {str(e)}"
 
-    def _write_files(self, files: List[Dict[str, str]]) -> str:
+    async def _write_files(self, files: List[Dict[str, str]]) -> str:
         """
         Write multiple files at once.
+        Runs type checking once after all files are written.
 
         Args:
             files: List of dicts with 'path' and 'content' keys
 
         Returns:
-            Summary of files written
+            Summary of files written with any type errors
         """
         results = []
         success_count = 0
         error_count = 0
+        written_ts_files = []
         
         for file_info in files:
             path = file_info["path"]
             content = file_info["content"]
-            result = self._write_file(path, content)
+            # Write without type check - we'll do one check at the end
+            result = await self._write_file(path, content, run_typecheck=False)
             
             if result.startswith("Successfully"):
                 success_count += 1
                 results.append(f"  ✓ {path} ({len(content)} chars)")
+                if path.endswith('.ts'):
+                    written_ts_files.append(self._normalize_path(path))
             else:
                 error_count += 1
                 results.append(f"  ✗ {path}: {result}")
@@ -161,13 +176,20 @@ class ToolExecutor:
             summary += f" ({error_count} errors)"
         summary += ":\n" + "\n".join(results)
         
+        # Run type check once for all written TypeScript files (filtered to only those files)
+        if written_ts_files:
+            type_errors = await self._run_type_check(written_ts_files)
+            if type_errors:
+                summary += type_errors
+        
         logger.info(f"Batch write: {success_count} success, {error_count} errors")
         return summary
 
-    def _diff_edit(self, path: str, diff: str) -> str:
+    async def _diff_edit(self, path: str, diff: str) -> str:
         """
         Apply surgical edits to a file using SEARCH/REPLACE blocks.
         Can apply multiple changes in one call - more efficient than multiple single edits.
+        Automatically runs type checking after successful edits.
         
         Args:
             path: Relative path to the file (e.g., 'src/scenes/GameScene.ts')
@@ -179,7 +201,7 @@ class ToolExecutor:
                   >>>>>>> REPLACE
             
         Returns:
-            Summary of changes applied or error messages
+            Summary of changes applied with any type errors detected
         """
         try:
             # Normalize path to ensure it's in src/
@@ -231,6 +253,12 @@ class ToolExecutor:
             summary = f"Applied {success_count}/{len(blocks)} changes to {normalized_path}"
             if results:
                 summary += ":\n" + "\n".join(results)
+            
+            # Auto-run type check if this is a TypeScript file and changes were made
+            if success_count > 0 and normalized_path.endswith('.ts'):
+                type_errors = await self._run_type_check(normalized_path)
+                if type_errors:
+                    summary += type_errors
             
             logger.info(f"diff_edit: {success_count} success, {failed_count} failed in {normalized_path}")
             return summary
@@ -660,12 +688,252 @@ class ToolExecutor:
             logger.error(f"Asset Sub-Agent error: {e}")
             return f"ERROR: Asset Sub-Agent failed: {str(e)}"
 
+    def _parse_typescript_errors(self, output: str) -> List[Dict[str, Any]]:
+        """
+        Parse TypeScript compiler output into structured error format.
+        
+        Args:
+            output: Raw tsc output string
+            
+        Returns:
+            List of error dictionaries with file, line, col, code, message
+        """
+        errors = []
+        
+        # Pattern for tsc errors: "src/file.ts(line,col): error TSxxxx: message"
+        # Also handles: "src/file.ts:line:col - error TSxxxx: message" (alternative format)
+        patterns = [
+            # Format: file(line,col): error TSxxxx: message
+            r'^(.+?)\((\d+),(\d+)\):\s*error\s+(TS\d+):\s*(.+)$',
+            # Format: file:line:col - error TSxxxx: message
+            r'^(.+?):(\d+):(\d+)\s*-\s*error\s+(TS\d+):\s*(.+)$',
+        ]
+        
+        for line in output.split('\n'):
+            line = line.strip()
+            if not line:
+                continue
+                
+            for pattern in patterns:
+                match = re.match(pattern, line)
+                if match:
+                    file_path, line_num, col, code, message = match.groups()
+                    errors.append({
+                        "file": file_path.strip(),
+                        "line": int(line_num),
+                        "col": int(col),
+                        "code": code,
+                        "message": message.strip()
+                    })
+                    break
+        
+        return errors
+
+    def _format_type_errors(
+        self, 
+        errors: List[Dict[str, Any]], 
+        modified_files: Optional[List[str]] = None
+    ) -> str:
+        """
+        Format parsed type errors into a readable string for the AI.
+        
+        Args:
+            errors: List of parsed error dictionaries
+            modified_files: If provided, only show errors in these files
+            
+        Returns:
+            Formatted error string or empty string if no errors
+        """
+        if not errors:
+            return ""
+        
+        # Filter to modified files if specified
+        if modified_files:
+            # Normalize paths for comparison
+            normalized_files = [f.lstrip('./') for f in modified_files]
+            filtered_errors = []
+            for e in errors:
+                error_file = e["file"]
+                # Check if error file matches any of the modified files
+                for mod_file in normalized_files:
+                    if mod_file in error_file or error_file in mod_file:
+                        filtered_errors.append(e)
+                        break
+            errors = filtered_errors
+        
+        if not errors:
+            return ""
+        
+        lines = [f"\nTYPE ERRORS DETECTED ({len(errors)}):"]
+        for e in errors[:10]:  # Limit to 10 errors
+            lines.append(f"  - {e['file']}:{e['line']}:{e['col']} - {e['code']}: {e['message']}")
+        
+        if len(errors) > 10:
+            lines.append(f"  ... and {len(errors) - 10} more errors")
+        
+        return "\n".join(lines)
+
+    async def _run_type_check(self, modified_files: Optional[List[str]] = None) -> str:
+        """
+        Run TypeScript type checking without emitting files.
+        
+        Args:
+            modified_files: Optional list of paths to filter errors to (can be single string or list)
+            
+        Returns:
+            Formatted error string or empty string if no errors
+        """
+        # Normalize input - accept both single string and list
+        if isinstance(modified_files, str):
+            modified_files = [modified_files]
+        
+        try:
+            # Run tsc --noEmit directly (npx ensures we use local typescript)
+            process = await asyncio.create_subprocess_exec(
+                'npx', 'tsc', '--noEmit',
+                cwd=str(self.game_path),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE
+            )
+            
+            stdout, stderr = await process.communicate()
+            output = stdout.decode('utf-8') + stderr.decode('utf-8')
+            
+            if process.returncode == 0:
+                return ""  # No errors
+            
+            # Parse errors from output
+            errors = self._parse_typescript_errors(output)
+            
+            if not errors:
+                # tsc failed but we couldn't parse errors - return raw output
+                if output.strip():
+                    return f"\nTYPE CHECK WARNING:\n{output[:500]}"
+                return ""
+            
+            return self._format_type_errors(errors, modified_files)
+            
+        except FileNotFoundError:
+            logger.warning("TypeScript compiler not found, skipping type check")
+            return ""
+        except Exception as e:
+            logger.error(f"Type check error: {e}")
+            return ""  # Don't block on type check failures
+
+    def _parse_vite_errors(self, output: str) -> List[Dict[str, Any]]:
+        """
+        Parse Vite build errors into structured format.
+        
+        Args:
+            output: Raw Vite build output
+            
+        Returns:
+            List of error dictionaries with file, line, message
+        """
+        errors = []
+        
+        # Multi-line patterns - need to check across the whole output
+        # Vite module resolution error: "Could not resolve X from Y"
+        # followed by "file: /path/to/file.ts"
+        resolve_match = re.search(
+            r'Could not resolve ["\']([^"\']+)["\'] from ["\']([^"\']+)["\']',
+            output
+        )
+        if resolve_match:
+            module_name = resolve_match.group(1)
+            source_file = resolve_match.group(2)
+            # Try to extract just the relative path
+            if '/src/' in source_file:
+                source_file = 'src/' + source_file.split('/src/')[-1]
+            errors.append({
+                "file": source_file,
+                "line": 1,
+                "col": 1,
+                "code": "MODULE",
+                "message": f"Cannot resolve module '{module_name}'"
+            })
+        
+        # Pattern for Vite/Rollup errors with file location
+        patterns = [
+            # Vite error format: file:line:col
+            r'(?:error|ERROR)[:\s]+.*?(\S+\.ts):(\d+):(\d+)[:\s]+(.+?)(?:\n|$)',
+            # Rollup error format
+            r'(\S+\.ts)\s*\((\d+):(\d+)\)[:\s]+(.+?)(?:\n|$)',
+            # esbuild/Vite format: file:line:col: error: message
+            r'^(\S+\.ts):(\d+):(\d+):\s*error:\s*(.+)$',
+        ]
+        
+        for line in output.split('\n'):
+            line = line.strip()
+            if not line:
+                continue
+            
+            # Try standard error patterns
+            for pattern in patterns:
+                match = re.search(pattern, line, re.IGNORECASE)
+                if match:
+                    groups = match.groups()
+                    if len(groups) >= 4:
+                        errors.append({
+                            "file": groups[0],
+                            "line": int(groups[1]),
+                            "col": int(groups[2]),
+                            "code": "VITE",
+                            "message": groups[3].strip()
+                        })
+                    break
+        
+        return errors
+
+    def _format_build_errors(self, output: str) -> str:
+        """
+        Format build output into a more structured, readable format.
+        
+        Args:
+            output: Raw build output
+            
+        Returns:
+            Formatted error string
+        """
+        # First try to parse TypeScript errors
+        ts_errors = self._parse_typescript_errors(output)
+        
+        # Then try Vite-specific errors
+        vite_errors = self._parse_vite_errors(output)
+        
+        # Combine and deduplicate
+        all_errors = ts_errors + vite_errors
+        
+        if not all_errors:
+            # No structured errors found - return truncated raw output
+            return f"BUILD FAILED:\n{output[:2000]}"
+        
+        # Format structured errors
+        lines = [f"BUILD FAILED - {len(all_errors)} error(s):"]
+        lines.append("")
+        
+        for i, e in enumerate(all_errors[:15], 1):
+            if e.get("line", 0) > 0:
+                lines.append(f"  {i}. {e['file']}:{e['line']}:{e['col']}")
+                lines.append(f"     {e['code']}: {e['message']}")
+            else:
+                lines.append(f"  {i}. {e['message']}")
+        
+        if len(all_errors) > 15:
+            lines.append(f"\n  ... and {len(all_errors) - 15} more errors")
+        
+        lines.append("")
+        lines.append("Fix the errors above and run build again.")
+        
+        return "\n".join(lines)
+
     async def _run_build(self) -> str:
         """
         Run npm build to compile the game.
+        Returns structured error output for easier debugging.
 
         Returns:
-            Build output including success message or errors
+            Build output including success message or structured errors
         """
         try:
             logger.info(f"Running npm build in {self.game_path}")
@@ -687,8 +955,8 @@ class ToolExecutor:
                 return "BUILD SUCCESSFUL. Game is ready at dist/index.html"
             else:
                 logger.warning(f"Build failed with return code {process.returncode}")
-                # Return the full error output so the LLM can see and fix errors
-                return f"BUILD FAILED:\n{output}"
+                # Return structured error output
+                return self._format_build_errors(output)
 
         except Exception as e:
             logger.error(f"Build process error: {e}")
