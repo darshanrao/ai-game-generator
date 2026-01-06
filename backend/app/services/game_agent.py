@@ -104,17 +104,53 @@ TOOLS = [
         }
     },
     {
-        "name": "list_directory",
-        "description": "List files and folders in a directory. Use this to see the project structure and what files exist.",
+        "name": "list_files_recursive",
+        "description": "List all files in a directory recursively. Shows complete file tree. Use to see what source files exist.",
         "input_schema": {
             "type": "object",
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Relative path to directory (e.g., 'src', 'src/scenes', 'src/objects')"
+                    "description": "Directory path to list (e.g., 'src')"
                 }
             },
             "required": ["path"]
+        }
+    },
+    {
+        "name": "view_source_code_definitions_top_level",
+        "description": "Parse source files and extract top-level definitions: classes, methods, functions, properties. Shows code structure without full content. Use to understand how files are organized.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Directory path to analyze (e.g., 'src')"
+                }
+            },
+            "required": ["path"]
+        }
+    },
+    {
+        "name": "search_files",
+        "description": "Search for a regex pattern across all source files. Returns matching lines with file path and line number. Use to find specific code or understand where things happen.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Directory to search in (e.g., 'src')"
+                },
+                "regex": {
+                    "type": "string",
+                    "description": "Regex pattern to search for (e.g., 'apple', 'spawnApple', 'this\\.physics')"
+                },
+                "file_pattern": {
+                    "type": "string",
+                    "description": "File glob pattern (default: '*.ts')"
+                }
+            },
+            "required": ["path", "regex"]
         }
     },
     {
@@ -231,18 +267,22 @@ SYSTEM_PROMPT = """You are a Phaser 3 game developer agent. You create TypeScrip
 
 - generate_asset(assets): Generate simple static assets in parallel. Use for basic games without animation needs.
 
-### Code Tools  
+### Code Understanding Tools
+- list_files_recursive(path): List all source files recursively
+- view_source_code_definitions_top_level(path): Extract class/method/property definitions from files - shows structure without full code
+- search_files(path, regex): Search for pattern across all files - find where things happen
+- read_file(path): Read full file contents
+
+### Code Writing Tools  
 - write_files(files): Create multiple files at once (PREFERRED for new games)
 - write_file(path, content): Create/update a single file (for fixes)
-- read_file(path): Read file contents
-- list_directory(path): See directory structure
 
 ### Build & Test
 - run_build(): Compile TypeScript and check for errors
 - run_playtest(duration): Test game in headless browser for runtime errors
 - get_phaser_docs(query): Search Phaser 3 documentation (only if stuck)
 
-## Workflow
+## Workflow for NEW Games
 
 1. ASSETS: Use prepare_game_assets() for games with animated characters
    - Describe the game and what assets you need
@@ -265,6 +305,19 @@ SYSTEM_PROMPT = """You are a Phaser 3 game developer agent. You create TypeScrip
 
 6. TEST: Run run_playtest() after build succeeds
 
+## Workflow for INVESTIGATING Issues (User Feedback)
+
+When user reports a problem, follow this investigation protocol:
+
+1. LIST: list_files_recursive('src') - see all source files
+2. UNDERSTAND: view_source_code_definitions_top_level('src') - see class/method structure
+3. SEARCH: search_files('src', 'keyword') - find where relevant code is
+4. READ: read_file('path') - examine specific code in detail
+5. FIX: write_file() to make targeted changes (don't rewrite everything)
+6. VERIFY: run_build() + run_playtest()
+
+IMPORTANT: Always investigate before fixing. Don't guess - find the actual code first.
+
 ## Asset Generation
 Use generate_asset() to create visual assets. Call ONCE with all needed assets:
 
@@ -281,15 +334,6 @@ Then in code:
 - preload(): this.load.image('player', 'assets/player.png');
 - create(): this.player = this.physics.add.sprite(100, 300, 'player');
 - Set body size: this.player.body.setSize(60, 60);
-
-## For Refinements/Fixes
-When the user provides feedback about an existing game:
-1. First, use list_directory('src') to see the current file structure
-2. Use read_file() to examine the relevant code
-3. Identify what needs to change
-4. Use write_file() to update specific files (don't rewrite everything)
-5. Run run_build() to verify
-6. Run run_playtest() to test
 
 ## Universal Principles
 
@@ -395,7 +439,7 @@ class GameAgent:
             user_content = f"Create this game: {message}\n\nPlan your file structure first, then use write_files() to create all files at once. Then run_build() to verify."
             session.original_prompt = message
         else:
-            user_content = f"User feedback: {message}\n\nFirst, examine the current code structure using list_directory('src') and read_file() to understand what exists. Then make targeted fixes to address the feedback. Run run_build() after changes."
+            user_content = f"User feedback: {message}\n\nInvestigate the issue first:\n1. list_files_recursive('src') to see files\n2. view_source_code_definitions_top_level('src') to understand structure\n3. search_files('src', '<relevant keyword>') to find where the issue might be\n4. read_file() the relevant files\n5. Make targeted fixes with write_file()\n6. run_build() and run_playtest() to verify"
         
         # Add user message to session
         session.add_user_message(message)

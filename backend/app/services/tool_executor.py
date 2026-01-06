@@ -1,9 +1,10 @@
 """
 Tool executor for the game generation agent.
-Handles execution of write_file, read_file, list_directory, run_build, run_playtest, 
-get_phaser_docs, generate_asset, and prepare_game_assets tools.
+Handles execution of write_file, read_file, list_files_recursive, view_source_code_definitions_top_level,
+search_files, run_build, run_playtest, get_phaser_docs, generate_asset, and prepare_game_assets tools.
 """
 import asyncio
+import re
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 import logging
@@ -32,7 +33,7 @@ class ToolExecutor:
         Initialize the tool executor.
 
         Args:
-            game_path: Path to the game directory
+            game_path: Path to the game directory (should be absolute)
             context7_api_key: API key for Context7 documentation service
             nanobanana_api_key: API key for NanoBanana/Gemini asset generation
             anthropic_api_key: Anthropic API key for Asset Sub-Agent
@@ -61,8 +62,16 @@ class ToolExecutor:
             return self._write_file(tool_input["path"], tool_input["content"])
         elif tool_name == "read_file":
             return self._read_file(tool_input["path"])
-        elif tool_name == "list_directory":
-            return self._list_directory(tool_input["path"])
+        elif tool_name == "list_files_recursive":
+            return self._list_files_recursive(tool_input["path"])
+        elif tool_name == "view_source_code_definitions_top_level":
+            return self._view_source_code_definitions(tool_input["path"])
+        elif tool_name == "search_files":
+            return self._search_files(
+                tool_input["path"],
+                tool_input["regex"],
+                tool_input.get("file_pattern", "*.ts")
+            )
         elif tool_name == "run_build":
             return await self._run_build()
         elif tool_name == "run_playtest":
@@ -174,15 +183,15 @@ class ToolExecutor:
             logger.error(f"Failed to read file {path}: {e}")
             return f"Error reading file: {str(e)}"
 
-    def _list_directory(self, path: str) -> str:
+    def _list_files_recursive(self, path: str) -> str:
         """
-        List contents of a directory in the game project.
-
+        List all files recursively in a directory.
+        
         Args:
-            path: Relative path to directory (e.g., 'src' or 'src/scenes')
-
+            path: Relative path to directory (e.g., 'src')
+            
         Returns:
-            Directory listing or error message
+            List of all files or error message
         """
         try:
             dir_path = self.game_path / path
@@ -191,21 +200,177 @@ class ToolExecutor:
             if not dir_path.is_dir():
                 return f"Error: '{path}' is not a directory"
             
-            items = []
-            for item in sorted(dir_path.iterdir()):
-                if item.name.startswith('.'):
-                    continue  # Skip hidden files
-                prefix = "[DIR]" if item.is_dir() else "[FILE]"
-                items.append(f"{prefix} {item.name}")
+            result = []
+            for file_path in sorted(dir_path.rglob("*")):
+                if file_path.is_file() and not any(p.startswith('.') for p in file_path.parts):
+                    rel_path = file_path.relative_to(self.game_path)
+                    result.append(str(rel_path))
             
-            if not items:
-                return "Empty directory"
+            if not result:
+                return "No files found"
             
-            logger.info(f"Listed {len(items)} items in {path}")
-            return "\n".join(items)
+            logger.info(f"Listed {len(result)} files recursively in {path}")
+            return "\n".join(result)
         except Exception as e:
-            logger.error(f"Failed to list directory {path}: {e}")
-            return f"Error listing directory: {str(e)}"
+            logger.error(f"Failed to list files in {path}: {e}")
+            return f"Error listing files: {str(e)}"
+
+    def _view_source_code_definitions(self, path: str) -> str:
+        """
+        Extract class/method/function definitions from all TypeScript files in path.
+        
+        Args:
+            path: Relative path to directory (e.g., 'src')
+            
+        Returns:
+            Formatted definitions for all files
+        """
+        try:
+            dir_path = self.game_path / path
+            if not dir_path.exists():
+                return f"Error: Directory '{path}' not found"
+            
+            results = []
+            
+            for file_path in sorted(dir_path.rglob("*.ts")):
+                if any(p.startswith('.') for p in file_path.parts):
+                    continue
+                    
+                rel_path = file_path.relative_to(self.game_path)
+                content = file_path.read_text(encoding='utf-8')
+                definitions = self._extract_definitions(content)
+                
+                if definitions:
+                    results.append(f"{rel_path}")
+                    results.append("│----")
+                    for defn in definitions:
+                        results.append(f"│{defn}")
+                    results.append("│----")
+                    results.append("")
+            
+            if not results:
+                return "No TypeScript files found or no definitions extracted"
+            
+            logger.info(f"Extracted definitions from {path}")
+            return "\n".join(results)
+        except Exception as e:
+            logger.error(f"Failed to extract definitions from {path}: {e}")
+            return f"Error extracting definitions: {str(e)}"
+
+    def _extract_definitions(self, content: str) -> List[str]:
+        """
+        Extract class, method, and property definitions from TypeScript content.
+        
+        Args:
+            content: TypeScript file content
+            
+        Returns:
+            List of definition signatures
+        """
+        definitions = []
+        lines = content.split('\n')
+        in_class = False
+        
+        for line in lines:
+            stripped = line.strip()
+            
+            # Skip empty lines and comments
+            if not stripped or stripped.startswith('//') or stripped.startswith('/*'):
+                continue
+            
+            # Class definition
+            class_match = re.match(r'(?:export\s+)?class\s+(\w+)(?:\s+extends\s+[^{]+)?', stripped)
+            if class_match:
+                definitions.append(stripped.split('{')[0].strip())
+                in_class = True
+                continue
+            
+            # Property with type annotation (inside class)
+            if in_class:
+                prop_match = re.match(r'(?:private|public|protected)?\s*(\w+)[!?]?\s*:\s*([^;=]+)', stripped)
+                if prop_match and not stripped.startswith('//'):
+                    prop_sig = stripped.split('=')[0].strip().rstrip(';')
+                    definitions.append(f"  {prop_sig}")
+                    continue
+            
+            # Method/function definition
+            method_match = re.match(r'(?:private|public|protected|async|static)?\s*(\w+)\s*\([^)]*\)\s*(?::\s*[^{]+)?', stripped)
+            if method_match:
+                method_name = method_match.group(1)
+                # Skip control flow keywords
+                if method_name not in ['if', 'for', 'while', 'switch', 'catch', 'constructor']:
+                    sig = stripped.split('{')[0].strip()
+                    if in_class:
+                        definitions.append(f"  {sig}")
+                    else:
+                        definitions.append(sig)
+                continue
+            
+            # Constructor
+            if 'constructor(' in stripped and in_class:
+                sig = stripped.split('{')[0].strip()
+                definitions.append(f"  {sig}")
+        
+        return definitions
+
+    def _search_files(self, path: str, regex: str, file_pattern: str = "*.ts") -> str:
+        """
+        Search for a regex pattern across all files matching the pattern.
+        
+        Args:
+            path: Directory to search in (e.g., 'src')
+            regex: Regex pattern to search for
+            file_pattern: File glob pattern (e.g., '*.ts')
+            
+        Returns:
+            Matching lines with file and line numbers
+        """
+        try:
+            dir_path = self.game_path / path
+            if not dir_path.exists():
+                return f"Error: Directory '{path}' not found"
+            
+            results = []
+            match_count = 0
+            max_results = 50  # Limit results to prevent context overflow
+            
+            try:
+                pattern = re.compile(regex, re.IGNORECASE)
+            except re.error as e:
+                return f"Invalid regex pattern: {e}"
+            
+            for file_path in sorted(dir_path.rglob(file_pattern)):
+                if match_count >= max_results:
+                    break
+                if any(p.startswith('.') for p in file_path.parts):
+                    continue
+                    
+                try:
+                    content = file_path.read_text(encoding='utf-8')
+                except Exception:
+                    continue
+                    
+                rel_path = file_path.relative_to(self.game_path)
+                
+                for i, line in enumerate(content.split('\n'), 1):
+                    if pattern.search(line):
+                        results.append(f"{rel_path}:{i}: {line.strip()[:100]}")
+                        match_count += 1
+                        if match_count >= max_results:
+                            break
+            
+            if not results:
+                return f"No matches found for '{regex}'"
+            
+            output = f"Found {len(results)} matches:\n\n" + "\n".join(results)
+            if match_count >= max_results:
+                output += f"\n\n(Results limited to {max_results})"
+            
+            logger.info(f"Search for '{regex}' found {len(results)} matches")
+            return output
+        except Exception as e:
+            logger.error(f"Failed to search files: {e}")
+            return f"Error searching files: {str(e)}"
 
     async def _get_phaser_docs(self, query: str) -> str:
         """

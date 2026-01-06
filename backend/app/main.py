@@ -34,8 +34,9 @@ app.add_middleware(
 )
 
 # Initialize services
-TEMPLATE_DIR = os.getenv("TEMPLATE_DIR", "./app/templates/phaser_template")
-GENERATED_GAMES_DIR = os.getenv("GENERATED_GAMES_DIR", "./generated_games")
+# Resolve to absolute paths at startup for consistent path handling across all services
+TEMPLATE_DIR = str(Path(os.getenv("TEMPLATE_DIR", "./app/templates/phaser_template")).resolve())
+GENERATED_GAMES_DIR = str(Path(os.getenv("GENERATED_GAMES_DIR", "./generated_games")).resolve())
 
 file_manager = FileManager(
     template_dir=TEMPLATE_DIR,
