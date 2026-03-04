@@ -63,9 +63,14 @@ The frontend will be available at `http://localhost:3000`.
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `ANTHROPIC_API_KEY` | Yes | Your Anthropic API key |
-| `CONTEXT7_API_KEY` | No | Context7 API key for enhanced Phaser documentation |
+| `ANTHROPIC_API_KEY` | Yes | Anthropic API key for core game generation |
+| `CONTEXT7_API_KEY` | No | Context7 API key for enhanced Phaser documentation (optional) |
+| `NANOBANANA_API_KEY` | No | NanoBanana (Gemini) API key for automated asset generation (optional but required for image/audio asset tools) |
 | `CORS_ORIGINS` | No | Allowed origins (default: `http://localhost:3000,http://localhost:5173`) |
+| `HOST` | No | Backend bind host (default: `0.0.0.0`) |
+| `PORT` | No | Backend port (default: `8000`) |
+| `TEMPLATE_DIR` | No | Path to the Phaser template directory (default: `./app/templates/phaser_template`) |
+| `GENERATED_GAMES_DIR` | No | Path where generated games are stored (default: `./generated_games`) |
 
 ## API Documentation
 

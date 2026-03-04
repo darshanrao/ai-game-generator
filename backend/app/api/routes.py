@@ -1,25 +1,34 @@
 """
 API routes for the game generator.
 """
+import re
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
 from typing import Optional, List
 from datetime import datetime
 import logging
 import os
+import json
+
+from slowapi import Limiter
+from slowapi.util import get_remote_address
+
+_GAME_ID_RE = re.compile(r'^[a-f0-9\-]{36}$')  # UUID v4 format
 
 from app.services.game_agent import GameAgent
 from app.services.session_store import ChatMessage
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+limiter = Limiter(key_func=get_remote_address)
 
 
 # ============== Request/Response Models ==============
 
 class ChatRequest(BaseModel):
     """Request model for chat endpoint (unified for create and refine)"""
-    message: str
+    message: str = Field(min_length=1, max_length=5000)
     game_id: Optional[str] = None  # None = new game, provided = continue conversation
 
 
@@ -66,18 +75,19 @@ class GameStatusResponse(BaseModel):
 # ============== Chat Endpoint (Primary) ==============
 
 @router.post("/chat", response_model=ChatResponse)
-async def chat(request: ChatRequest, req: Request):
+@limiter.limit("20/minute")
+async def chat(body: ChatRequest, request: Request):
     """
     Unified chat endpoint for game generation and refinement.
-    
+
     - If game_id is None: Creates a new game
     - If game_id is provided: Continues conversation for existing game
-    
+
     This enables human-in-the-loop feedback where users can iteratively
     refine their games through natural conversation.
     """
-    file_manager = req.app.state.file_manager
-    session_store = req.app.state.session_store
+    file_manager = request.app.state.file_manager
+    session_store = request.app.state.session_store
     api_key = os.getenv("ANTHROPIC_API_KEY")
     context7_api_key = os.getenv("CONTEXT7_API_KEY")
     nanobanana_api_key = os.getenv("NANOBANANA_API_KEY")
@@ -89,15 +99,17 @@ async def chat(request: ChatRequest, req: Request):
         )
 
     try:
-        if request.game_id:
+        if body.game_id:
+            if not _GAME_ID_RE.match(body.game_id):
+                raise HTTPException(status_code=400, detail="Invalid game_id format")
             # Continue existing conversation
-            session = session_store.load(request.game_id)
+            session = session_store.load(body.game_id)
             if not session:
                 raise HTTPException(
                     status_code=404,
-                    detail=f"Game session not found: {request.game_id}"
+                    detail=f"Game session not found: {body.game_id}"
                 )
-            game_id = request.game_id
+            game_id = body.game_id
             logger.info(f"Continuing session for game {game_id}")
         else:
             # Create new game + session
@@ -105,15 +117,16 @@ async def chat(request: ChatRequest, req: Request):
             session = session_store.create(game_id, game_path)
             logger.info(f"Created new game session: {game_id}")
 
-        # Run the agent with session
+        # Run the agent with session (semaphore limits concurrent generations)
         agent = GameAgent(
             api_key=api_key,
             context7_api_key=context7_api_key,
             nanobanana_api_key=nanobanana_api_key,
             max_turns=30
         )
-        result = await agent.run(request.message, session)
-        
+        async with request.app.state.generation_semaphore:
+            result = await agent.run(body.message, session)
+
         # Save updated session
         session_store.save(session)
 
@@ -146,6 +159,78 @@ async def chat(request: ChatRequest, req: Request):
     except Exception as e:
         logger.error(f"Chat error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Chat error: {str(e)}")
+
+
+# ============== Streaming Chat Endpoint ==============
+
+@router.post("/chat/stream")
+@limiter.limit("20/minute")
+async def chat_stream(body: ChatRequest, request: Request):
+    """
+    Streaming SSE version of /chat.
+    Yields server-sent events for each tool call, build step, and agent action.
+    """
+    file_manager = request.app.state.file_manager
+    session_store = request.app.state.session_store
+    api_key = os.getenv("ANTHROPIC_API_KEY")
+    context7_api_key = os.getenv("CONTEXT7_API_KEY")
+    nanobanana_api_key = os.getenv("NANOBANANA_API_KEY")
+
+    if not api_key:
+        async def error_gen():
+            yield f"data: {json.dumps({'type': 'error', 'message': 'AI generator not initialized. Check ANTHROPIC_API_KEY.'})}\n\n"
+        return StreamingResponse(
+            error_gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+        )
+
+    semaphore = request.app.state.generation_semaphore
+
+    async def event_generator():
+        try:
+            if body.game_id:
+                if not _GAME_ID_RE.match(body.game_id):
+                    yield f"data: {json.dumps({'type': 'error', 'message': 'Invalid game_id format'})}\n\n"
+                    return
+                session = session_store.load(body.game_id)
+                if not session:
+                    yield f"data: {json.dumps({'type': 'error', 'message': f'Game session not found: {body.game_id}'})}\n\n"
+                    return
+                game_id = body.game_id
+                logger.info(f"Streaming: continuing session for game {game_id}")
+            else:
+                game_id, game_path = file_manager.create_game_directory()
+                session = session_store.create(game_id, game_path)
+                logger.info(f"Streaming: created new game session {game_id}")
+                yield f"data: {json.dumps({'type': 'game_created', 'game_id': game_id})}\n\n"
+
+            agent = GameAgent(
+                api_key=api_key,
+                context7_api_key=context7_api_key,
+                nanobanana_api_key=nanobanana_api_key,
+                max_turns=30
+            )
+
+            async with semaphore:
+                async for event in agent.run_stream(body.message, session):
+                    yield f"data: {json.dumps(event)}\n\n"
+
+                    if event["type"] in ("done", "error"):
+                        session_store.save(session)
+
+        except Exception as e:
+            logger.error(f"Streaming chat error: {e}", exc_info=True)
+            yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        }
+    )
 
 
 # ============== Legacy Generate Endpoint (Deprecated) ==============

@@ -944,8 +944,15 @@ class ToolExecutor:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE
             )
-            
-            stdout, stderr = await process.communicate()
+
+            try:
+                stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=300)
+            except asyncio.TimeoutError:
+                process.kill()
+                await process.communicate()
+                self.last_build_success = False
+                return "BUILD ERROR: Timed out after 5 minutes"
+
             output = stdout.decode('utf-8') + stderr.decode('utf-8')
             self.build_output = output
             self.last_build_success = process.returncode == 0
@@ -1161,9 +1168,15 @@ class ToolExecutor:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE
             )
-            
-            stdout, stderr = await process.communicate()
-            
+
+            try:
+                stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=300)
+            except asyncio.TimeoutError:
+                process.kill()
+                await process.communicate()
+                logger.error("npm install timed out after 5 minutes")
+                return False
+
             if process.returncode == 0:
                 logger.info("npm install successful")
                 return True

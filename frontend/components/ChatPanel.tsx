@@ -2,7 +2,10 @@
 
 import { useState, FormEvent, useRef, useEffect } from 'react';
 import { Send, Sparkles, User, Bot, RotateCcw } from 'lucide-react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import LoadingSpinner from './LoadingSpinner';
+import ActivityFeed, { ActivityItem } from './ActivityFeed';
 import { ChatMessage } from '@/lib/api';
 
 interface ChatPanelProps {
@@ -10,6 +13,8 @@ interface ChatPanelProps {
   onSubmit: (message: string) => void;
   isLoading: boolean;
   onNewGame: () => void;
+  activityItems?: ActivityItem[];
+  currentTurn?: number;
 }
 
 function MessageBubble({ message }: { message: ChatMessage }) {
@@ -29,18 +34,39 @@ function MessageBubble({ message }: { message: ChatMessage }) {
       </div>
       
       {/* Message Content */}
-      <div className={`max-w-[80%] ${isUser ? 'text-right' : ''}`}>
+      <div className={`max-w-[80%] ${isUser ? 'text-right' : 'w-full'}`}>
         <div className={`inline-block px-4 py-2.5 rounded-2xl ${
-          isUser 
-            ? 'bg-accent-primary text-white rounded-br-md' 
-            : 'bg-bg-tertiary text-text-primary rounded-bl-md border border-border'
+          isUser
+            ? 'bg-accent-primary text-white rounded-br-md'
+            : 'bg-bg-tertiary text-text-primary rounded-bl-md border border-border w-full'
         }`}>
-          <p className="text-sm whitespace-pre-wrap">{message.content}</p>
+          {isUser ? (
+            <p className="text-sm whitespace-pre-wrap">{message.content}</p>
+          ) : (
+            <div className="text-sm prose-chat">
+              <ReactMarkdown
+                remarkPlugins={[remarkGfm]}
+                components={{
+                  h2: ({ children }) => <p className="text-sm font-semibold text-text-primary mt-2 mb-1 first:mt-0">{children}</p>,
+                  h3: ({ children }) => <p className="text-sm font-medium text-text-primary mt-1.5 mb-0.5">{children}</p>,
+                  p: ({ children }) => <p className="text-sm text-text-primary mb-1.5 last:mb-0 leading-relaxed">{children}</p>,
+                  ul: ({ children }) => <ul className="text-sm text-text-primary space-y-0.5 ml-3 mb-1.5">{children}</ul>,
+                  ol: ({ children }) => <ol className="text-sm text-text-primary space-y-0.5 ml-3 mb-1.5 list-decimal">{children}</ol>,
+                  li: ({ children }) => <li className="text-sm text-text-primary flex gap-1.5"><span className="text-accent-secondary mt-1 flex-shrink-0">•</span><span>{children}</span></li>,
+                  strong: ({ children }) => <strong className="font-semibold text-text-primary">{children}</strong>,
+                  code: ({ children }) => <code className="px-1 py-0.5 rounded bg-bg-primary text-accent-secondary font-mono text-xs">{children}</code>,
+                  hr: () => <hr className="border-border my-2" />,
+                }}
+              >
+                {message.content}
+              </ReactMarkdown>
+            </div>
+          )}
         </div>
         <p className="text-xs text-text-muted mt-1 px-1">
-          {new Date(message.timestamp).toLocaleTimeString([], { 
-            hour: '2-digit', 
-            minute: '2-digit' 
+          {new Date(message.timestamp).toLocaleTimeString([], {
+            hour: '2-digit',
+            minute: '2-digit'
           })}
         </p>
       </div>
@@ -69,9 +95,9 @@ function WelcomeScreen({ onExampleClick }: { onExampleClick: (example: string) =
       <div className="p-4 rounded-lg bg-bg-tertiary border border-border">
         <h3 className="text-sm font-medium text-text-primary mb-2">Example prompts</h3>
         <ul className="text-sm text-text-muted space-y-1">
-          {examples.map((example, i) => (
-            <li 
-              key={i} 
+          {examples.map((example) => (
+            <li
+              key={example}
               className="cursor-pointer hover:text-accent-secondary transition-colors"
               onClick={() => onExampleClick(example)}
             >
@@ -84,7 +110,7 @@ function WelcomeScreen({ onExampleClick }: { onExampleClick: (example: string) =
   );
 }
 
-export default function ChatPanel({ messages, onSubmit, isLoading, onNewGame }: ChatPanelProps) {
+export default function ChatPanel({ messages, onSubmit, isLoading, onNewGame, activityItems = [], currentTurn = 0 }: ChatPanelProps) {
   const [input, setInput] = useState('');
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -151,19 +177,29 @@ export default function ChatPanel({ messages, onSubmit, isLoading, onNewGame }: 
           <WelcomeScreen onExampleClick={handleExampleClick} />
         ) : (
           <div className="space-y-4">
-            {messages.map((message, index) => (
-              <MessageBubble key={index} message={message} />
+            {messages.map((message) => (
+              <MessageBubble key={`${message.role}-${message.timestamp}`} message={message} />
             ))}
             
-            {/* Loading indicator */}
+            {/* Loading indicator with activity feed */}
             {isLoading && (
               <div className="flex gap-3">
                 <div className="flex-shrink-0 w-8 h-8 rounded-full bg-accent-secondary flex items-center justify-center">
                   <Bot className="w-4 h-4 text-white" />
                 </div>
-                <div className="flex items-center gap-2 px-4 py-2.5 rounded-2xl rounded-bl-md bg-bg-tertiary border border-border">
-                  <LoadingSpinner size={16} />
-                  <span className="text-sm text-text-muted">Generating...</span>
+                <div className="flex-1 min-w-0">
+                  {activityItems.length > 0 ? (
+                    <ActivityFeed
+                      items={activityItems}
+                      currentTurn={currentTurn}
+                      maxTurns={30}
+                    />
+                  ) : (
+                    <div className="flex items-center gap-2 px-4 py-2.5 rounded-2xl rounded-bl-md bg-bg-tertiary border border-border">
+                      <LoadingSpinner size={16} />
+                      <span className="text-sm text-text-muted">Starting...</span>
+                    </div>
+                  )}
                 </div>
               </div>
             )}

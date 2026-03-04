@@ -1,9 +1,10 @@
 'use client';
 
-import { useState, useCallback, useRef } from 'react';
+import { useState, useCallback, useRef, useEffect } from 'react';
 import ChatPanel from '@/components/ChatPanel';
 import GamePreview from '@/components/GamePreview';
-import { sendMessage, getGameUrl, APIError, ChatMessage } from '@/lib/api';
+import { streamChat, getGameUrl, APIError, ChatMessage } from '@/lib/api';
+import { ActivityItem } from '@/components/ActivityFeed';
 
 interface GameSession {
   gameId: string | null;
@@ -20,13 +21,28 @@ export default function Home() {
     status: 'idle'
   });
   const [refreshKey, setRefreshKey] = useState(0);
-  
+  const [activityItems, setActivityItems] = useState<ActivityItem[]>([]);
+  const [currentTurn, setCurrentTurn] = useState(0);
+
   // Use ref to always get current gameId (avoids stale closure)
   const gameIdRef = useRef<string | null>(null);
   gameIdRef.current = session.gameId;
 
+  // AbortController ref — cancelled when component unmounts or a new submit starts
+  const abortRef = useRef<AbortController | null>(null);
+
+  // Cancel any in-flight stream when the component unmounts
+  useEffect(() => {
+    return () => { abortRef.current?.abort(); };
+  }, []);
+
   const handleSubmit = useCallback(async (message: string) => {
-    // Add optimistic user message to UI
+    // Cancel any previous in-flight stream
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    // Optimistic user message
     const userMessage: ChatMessage = {
       role: 'user',
       content: message,
@@ -38,43 +54,101 @@ export default function Home() {
       status: 'generating',
       messages: [...prev.messages, userMessage]
     }));
+    setActivityItems([]);
+    setCurrentTurn(0);
+
+    const currentGameId = gameIdRef.current;
 
     try {
-      // Use ref to get current gameId (not stale from closure)
-      const currentGameId = gameIdRef.current;
-      console.log(`[Chat] Sending message with gameId: ${currentGameId ?? 'NEW GAME'}`);
-      
-      const response = await sendMessage(message, currentGameId ?? undefined);
-      console.log(`[Chat] Response received - gameId: ${response.game_id}, status: ${response.status}`);
+      for await (const event of streamChat(message, currentGameId ?? undefined, controller.signal)) {
+        switch (event.type) {
+          case 'game_created':
+            gameIdRef.current = event.game_id!;
+            setSession(prev => ({ ...prev, gameId: event.game_id! }));
+            break;
 
-      setSession(prev => ({
-        gameId: response.game_id,
-        gameUrl: response.game_url ? getGameUrl(response.game_url) : null,
-        messages: response.messages, // Use server's authoritative message list
-        status: response.status === 'success' ? 'ready' : 'error'
-      }));
-      
-      // Reset refresh key to reload iframe with new build
-      setRefreshKey(0);
+          case 'turn_start':
+            setCurrentTurn(event.turn!);
+            break;
+
+          case 'tool_call':
+            setActivityItems(prev => [...prev, {
+              id: event.tool_use_id ?? `${event.turn}-${event.tool_name}`,
+              type: 'tool',
+              toolName: event.tool_name,
+              label: event.description!,
+              status: 'running',
+              turn: event.turn!
+            }]);
+            break;
+
+          case 'tool_result': {
+            const itemId = event.tool_use_id ?? `${event.turn}-${event.tool_name}`;
+            setActivityItems(prev => prev.map(item =>
+              item.id === itemId
+                ? { ...item, status: event.success ? 'done' : 'error', durationMs: event.duration_ms }
+                : item
+            ));
+            break;
+          }
+
+          case 'build_log':
+            setActivityItems(prev => {
+              const lastBuildIdx = [...prev].reverse().findIndex(
+                i => i.toolName === 'run_build' && i.status === 'running'
+              );
+              if (lastBuildIdx === -1) return prev;
+              const realIdx = prev.length - 1 - lastBuildIdx;
+              return prev.map((item, idx) =>
+                idx === realIdx
+                  ? { ...item, buildLines: [...(item.buildLines ?? []), event.line!] }
+                  : item
+              );
+            });
+            break;
+
+          case 'done':
+            setSession({
+              gameId: event.game_id!,
+              gameUrl: event.game_url ? getGameUrl(event.game_url) : null,
+              messages: (event.messages as ChatMessage[]) ?? [],
+              status: event.status === 'success' ? 'ready' : 'error'
+            });
+            setRefreshKey(prev => prev + 1);
+            break;
+
+          case 'error':
+            setSession(prev => ({
+              ...prev,
+              status: 'error',
+              messages: [...prev.messages, {
+                role: 'assistant',
+                content: `Error: ${event.message}`,
+                timestamp: new Date().toISOString()
+              }]
+            }));
+            break;
+        }
+      }
     } catch (error) {
-      const errorMessage = error instanceof APIError 
-        ? error.message 
-        : 'An unexpected error occurred. Please try again.';
+      // Ignore intentional cancellation (unmount / new submit)
+      if (error instanceof Error && error.name === 'AbortError') return;
 
-      // Add error message to chat
-      const errorChatMessage: ChatMessage = {
-        role: 'assistant',
-        content: `Error: ${errorMessage}`,
-        timestamp: new Date().toISOString()
-      };
+      const errorMessage = error instanceof APIError
+        ? error.message
+        : 'An unexpected error occurred. Please try again.';
 
       setSession(prev => ({
         ...prev,
         status: 'error',
-        messages: [...prev.messages, errorChatMessage]
+        messages: [...prev.messages, {
+          role: 'assistant',
+          content: `Error: ${errorMessage}`,
+          timestamp: new Date().toISOString()
+        }]
       }));
     }
-  }, []); // No dependencies needed since we use ref for gameId
+  }, []); // No dependencies needed since we use refs
 
   const handleRefresh = useCallback(() => {
     setRefreshKey(prev => prev + 1);
@@ -87,12 +161,14 @@ export default function Home() {
       messages: [],
       status: 'idle'
     });
+    setActivityItems([]);
+    setCurrentTurn(0);
     setRefreshKey(0);
   }, []);
 
   // Add refresh key to gameUrl to force iframe reload
-  const gameUrlWithRefresh = session.gameUrl 
-    ? `${session.gameUrl}?refresh=${refreshKey}` 
+  const gameUrlWithRefresh = session.gameUrl
+    ? `${session.gameUrl}?refresh=${refreshKey}`
     : null;
 
   return (
@@ -104,6 +180,8 @@ export default function Home() {
           onSubmit={handleSubmit}
           isLoading={session.status === 'generating'}
           onNewGame={handleNewGame}
+          activityItems={activityItems}
+          currentTurn={currentTurn}
         />
       </div>
 

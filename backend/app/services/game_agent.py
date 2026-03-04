@@ -6,9 +6,12 @@ Includes Context7 integration for Phaser 3 documentation lookup.
 Supports session-based conversations for human-in-the-loop feedback.
 """
 import logging
+import os
+import time
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, AsyncGenerator
 from dataclasses import dataclass
+import httpx
 from anthropic import Anthropic
 
 from .tool_executor import ToolExecutor
@@ -377,6 +380,37 @@ When done, provide a brief summary of what you created or changed.
 """
 
 
+def _describe_tool(name: str, input_data: dict) -> str:
+    """Map tool name + input to a human-readable description."""
+    if name == "write_files":
+        files = input_data.get("files", [])
+        count = len(files)
+        names = ", ".join(f.get("path", "") for f in files[:3])
+        suffix = "..." if count > 3 else ""
+        return f"Writing {count} file{'s' if count != 1 else ''}: {names}{suffix}"
+    elif name == "write_file":
+        return f"Writing file: {input_data.get('path', '')}"
+    elif name == "diff_edit":
+        return f"Editing file: {input_data.get('path', '')}"
+    elif name == "read_file":
+        return f"Reading file: {input_data.get('path', '')}"
+    elif name == "list_files_recursive":
+        return f"Listing files in: {input_data.get('path', '.')}"
+    elif name == "search_files":
+        return f"Searching for: {input_data.get('regex', '')}"
+    elif name == "view_source_code_definitions_top_level":
+        return f"Analyzing code structure in: {input_data.get('path', '.')}"
+    elif name == "run_build":
+        return "Compiling TypeScript"
+    elif name == "run_playtest":
+        return "Playtesting game"
+    elif name == "get_phaser_docs":
+        return f"Looking up Phaser docs: {input_data.get('query', '')}"
+    elif name in ("generate_asset", "prepare_game_assets"):
+        return "Generating game assets"
+    return name.replace("_", " ").title()
+
+
 class GameAgent:
     """
     Agent that generates Phaser 3 games using Anthropic Tool Use.
@@ -411,7 +445,11 @@ class GameAgent:
             raise ValueError("ANTHROPIC_API_KEY is required")
         
         self.api_key = api_key  # Store for sub-agent
-        self.client = Anthropic(api_key=api_key)
+        self.client = Anthropic(
+            api_key=api_key,
+            timeout=httpx.Timeout(600.0, connect=10.0),  # 10m total, 10s connect
+        )
+        self.model = os.getenv("CLAUDE_MODEL", "claude-sonnet-4-20250514")
         self.context7_api_key = context7_api_key
         self.nanobanana_api_key = nanobanana_api_key
         self.max_turns = max_turns
@@ -472,12 +510,11 @@ class GameAgent:
         for turn in range(self.max_turns):
             turns_used = turn + 1
             logger.info(f"Agent turn {turn + 1}/{self.max_turns}")
-            print(f"\n=== TURN {turn + 1}/{self.max_turns} ===")
 
             try:
                 # Call Claude with tools
                 response = self.client.messages.create(
-                    model="claude-sonnet-4-20250514",
+                    model=self.model,
                     max_tokens=8192,
                     system=SYSTEM_PROMPT,
                     tools=TOOLS,
@@ -547,11 +584,9 @@ class GameAgent:
                         
                         # Execute the tool
                         logger.info(f"Executing tool: {block.name}")
-                        print(f"  [TOOL] {block.name}({list(block.input.keys()) if block.input else ''})")
+                        logger.debug(f"  [TOOL] {block.name}({list(block.input.keys()) if block.input else ''})")
                         result = await executor.execute(block.name, block.input)
-                        # Show truncated result
-                        result_preview = result[:150].replace('\n', ' ') if len(result) > 150 else result.replace('\n', ' ')
-                        print(f"  [RESULT] {result_preview}...")
+                        logger.debug(f"  [RESULT] {result[:150].replace(chr(10), ' ')}")
                         
                         tool_results.append({
                             "type": "tool_result",
@@ -592,3 +627,165 @@ class GameAgent:
             error=f"Max turns ({self.max_turns}) reached without successful build",
             assistant_message=f"Reached maximum turns ({self.max_turns}). The game may be partially complete."
         )
+
+    async def run_stream(self, message: str, session: Session) -> AsyncGenerator[Dict[str, Any], None]:
+        """
+        Same as run() but yields SSE event dicts at each step for real-time UI updates.
+        """
+        game_path = session.get_game_path()
+
+        executor = ToolExecutor(
+            game_path,
+            context7_api_key=self.context7_api_key,
+            nanobanana_api_key=self.nanobanana_api_key,
+            anthropic_api_key=self.api_key
+        )
+
+        if not session.npm_installed:
+            install_success = await executor.run_install()
+            if not install_success:
+                yield {"type": "error", "message": "Failed to install npm dependencies"}
+                return
+            session.npm_installed = True
+
+        is_new_game = len(session.messages) == 0
+
+        if is_new_game:
+            user_content = f"Create this game: {message}\n\nPlan your file structure first, then use write_files() to create all files at once. Then run_build() to verify."
+            session.original_prompt = message
+        else:
+            user_content = f"User feedback: {message}\n\nInvestigate the issue first:\n1. list_files_recursive('src') to see files\n2. view_source_code_definitions_top_level('src') to understand structure\n3. search_files('src', '<relevant keyword>') to find where the issue might be\n4. read_file() the relevant files\n5. Make targeted fixes with write_file()\n6. run_build() and run_playtest() to verify"
+
+        session.add_user_message(message)
+
+        messages = session.messages.copy()
+        messages.append({"role": "user", "content": user_content})
+
+        last_assistant_text = ""
+        game_id = game_path.name
+
+        for turn in range(self.max_turns):
+            yield {"type": "turn_start", "turn": turn + 1, "max_turns": self.max_turns}
+            logger.info(f"[stream] Agent turn {turn + 1}/{self.max_turns}")
+
+            try:
+                response = self.client.messages.create(
+                    model=self.model,
+                    max_tokens=8192,
+                    system=SYSTEM_PROMPT,
+                    tools=TOOLS,
+                    messages=messages
+                )
+
+                for block in response.content:
+                    if block.type == "text":
+                        last_assistant_text = block.text
+
+                if response.stop_reason == "end_turn":
+                    if executor.last_build_success:
+                        session.add_assistant_message(last_assistant_text or "Game updated successfully.")
+                        session.messages = messages
+                        game_url = f"/games/{game_id}/dist/index.html"
+                        # Build chat_history for done event
+                        chat_messages = [
+                            {"role": msg.role, "content": msg.content, "timestamp": msg.timestamp}
+                            if hasattr(msg, 'role') else msg
+                            for msg in session.chat_history
+                        ]
+                        yield {
+                            "type": "agent_message",
+                            "content": last_assistant_text or "Game updated successfully."
+                        }
+                        yield {
+                            "type": "done",
+                            "game_id": game_id,
+                            "game_url": game_url,
+                            "status": "success",
+                            "turns": turn + 1,
+                            "messages": chat_messages
+                        }
+                        return
+                    else:
+                        end_content = []
+                        for block in response.content:
+                            if block.type == "text":
+                                end_content.append({"type": "text", "text": block.text})
+                        messages.append({
+                            "role": "assistant",
+                            "content": end_content if end_content else [{"type": "text", "text": "Done."}]
+                        })
+                        messages.append({
+                            "role": "user",
+                            "content": "The build has not succeeded yet. Please run run_build() to check for errors and fix any issues."
+                        })
+                        continue
+
+                # Process tool calls
+                tool_results = []
+                assistant_content = []
+
+                for block in response.content:
+                    if block.type == "text":
+                        assistant_content.append({"type": "text", "text": block.text})
+                    elif block.type == "tool_use":
+                        assistant_content.append({
+                            "type": "tool_use",
+                            "id": block.id,
+                            "name": block.name,
+                            "input": block.input
+                        })
+
+                        yield {
+                            "type": "tool_call",
+                            "turn": turn + 1,
+                            "tool_name": block.name,
+                            "tool_use_id": block.id,
+                            "description": _describe_tool(block.name, block.input)
+                        }
+
+                        start = time.time()
+                        result = await executor.execute(block.name, block.input)
+                        duration_ms = int((time.time() - start) * 1000)
+
+                        # Stream build log lines individually
+                        if block.name == "run_build":
+                            for line in result.split('\n'):
+                                if line.strip():
+                                    yield {"type": "build_log", "line": line}
+
+                        success = "error" not in result.lower()[:50]
+                        yield {
+                            "type": "tool_result",
+                            "turn": turn + 1,
+                            "tool_name": block.name,
+                            "tool_use_id": block.id,
+                            "success": success,
+                            "preview": result[:120].replace('\n', ' '),
+                            "duration_ms": duration_ms
+                        }
+
+                        tool_results.append({
+                            "type": "tool_result",
+                            "tool_use_id": block.id,
+                            "content": result
+                        })
+
+                messages.append({"role": "assistant", "content": assistant_content})
+                if tool_results:
+                    messages.append({"role": "user", "content": tool_results})
+
+            except Exception as e:
+                logger.error(f"[stream] Agent error on turn {turn + 1}: {e}")
+                session.add_assistant_message(f"Error: {str(e)}")
+                session.messages = messages
+                yield {"type": "error", "message": str(e)}
+                return
+
+        # Max turns reached
+        logger.warning(f"[stream] Agent reached max turns ({self.max_turns})")
+        session.add_assistant_message(f"Reached maximum turns ({self.max_turns}) without completing successfully.")
+        session.messages = messages
+        yield {
+            "type": "error",
+            "message": f"Max turns ({self.max_turns}) reached without successful build"
+        }
