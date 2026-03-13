@@ -8,10 +8,15 @@ export default defineConfig({
     assetsDir: 'assets',
     copyPublicDir: true,
     rollupOptions: {
+      external: ['phaser'],
       output: {
-        manualChunks: {
-          phaser: ['phaser']
-        }
+        format: 'iife',
+        name: 'Game',
+        globals: {
+          phaser: 'Phaser'
+        },
+        entryFileNames: 'assets/[name].js',
+        assetFileNames: 'assets/[name][extname]'
       }
     }
   },

@@ -7,6 +7,7 @@ Supports session-based conversations for human-in-the-loop feedback.
 """
 import logging
 import os
+import shutil
 import time
 from pathlib import Path
 from typing import List, Dict, Any, Optional, AsyncGenerator
@@ -454,6 +455,29 @@ class GameAgent:
         self.nanobanana_api_key = nanobanana_api_key
         self.max_turns = max_turns
 
+    @staticmethod
+    def _cleanup_game_directory(game_path: Path) -> None:
+        """Remove build artifacts, keeping only dist/ and session.json to minimize storage."""
+        try:
+            cleanup_dirs = ['node_modules', 'src', 'public']
+            cleanup_files = ['package.json', 'package-lock.json', 'tsconfig.json', 'vite.config.ts']
+            
+            for dirname in cleanup_dirs:
+                dirpath = game_path / dirname
+                if dirpath.exists():
+                    shutil.rmtree(dirpath)
+                    logger.info(f"Cleanup: removed {dirname}/")
+            
+            for fname in cleanup_files:
+                fpath = game_path / fname
+                if fpath.exists():
+                    fpath.unlink()
+                    logger.info(f"Cleanup: removed {fname}")
+                    
+            logger.info(f"Post-build cleanup complete for {game_path.name}")
+        except Exception as e:
+            logger.warning(f"Post-build cleanup error (non-fatal): {e}")
+
     async def run(self, message: str, session: Session) -> AgentResult:
         """
         Run the agent with session context.
@@ -539,6 +563,9 @@ class GameAgent:
                         
                         # Save the Anthropic messages back to session
                         session.messages = messages
+                        
+                        # Clean up build artifacts to minimize storage
+                        self._cleanup_game_directory(game_path)
                         
                         return AgentResult(
                             success=True,
@@ -696,6 +723,8 @@ class GameAgent:
                             "type": "agent_message",
                             "content": last_assistant_text or "Game updated successfully."
                         }
+                        # Clean up build artifacts to minimize storage
+                        self._cleanup_game_directory(game_path)
                         yield {
                             "type": "done",
                             "game_id": game_id,
