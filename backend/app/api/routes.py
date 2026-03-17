@@ -2,7 +2,7 @@
 API routes for the game generator.
 """
 import re
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Depends, Header
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from typing import Optional, List
@@ -15,6 +15,13 @@ from slowapi import Limiter
 from slowapi.util import get_remote_address
 
 _GAME_ID_RE = re.compile(r'^[a-f0-9\-]{36}$')  # UUID v4 format
+
+
+async def verify_token(x_api_key: Optional[str] = Header(None)):
+    """Validate shared access key. Skipped if API_SECRET is not configured."""
+    secret = os.getenv("API_SECRET", "")
+    if secret and x_api_key != secret:
+        raise HTTPException(status_code=401, detail="Invalid or missing access key")
 
 from app.services.game_agent import GameAgent
 from app.services.session_store import ChatMessage
@@ -72,9 +79,17 @@ class GameStatusResponse(BaseModel):
     game_url: Optional[str] = None
 
 
+# ============== Auth Verify ==============
+
+@router.get("/verify", dependencies=[Depends(verify_token)])
+async def verify():
+    """Lightweight endpoint to validate an access key before showing the UI."""
+    return {"ok": True}
+
+
 # ============== Chat Endpoint (Primary) ==============
 
-@router.post("/chat", response_model=ChatResponse)
+@router.post("/chat", response_model=ChatResponse, dependencies=[Depends(verify_token)])
 @limiter.limit("20/minute")
 async def chat(body: ChatRequest, request: Request):
     """
@@ -163,7 +178,7 @@ async def chat(body: ChatRequest, request: Request):
 
 # ============== Streaming Chat Endpoint ==============
 
-@router.post("/chat/stream")
+@router.post("/chat/stream", dependencies=[Depends(verify_token)])
 @limiter.limit("20/minute")
 async def chat_stream(body: ChatRequest, request: Request):
     """

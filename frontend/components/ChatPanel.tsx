@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, FormEvent, useRef, useEffect } from 'react';
-import { Send, Sparkles, User, Bot, RotateCcw } from 'lucide-react';
+import { Send, Sparkles, User, Bot, RotateCcw, KeyRound } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import LoadingSpinner from './LoadingSpinner';
@@ -15,6 +15,7 @@ interface ChatPanelProps {
   onNewGame: () => void;
   activityItems?: ActivityItem[];
   currentTurn?: number;
+  onChangeToken?: () => void;
 }
 
 function MessageBubble({ message }: { message: ChatMessage }) {
@@ -110,7 +111,7 @@ function WelcomeScreen({ onExampleClick }: { onExampleClick: (example: string) =
   );
 }
 
-export default function ChatPanel({ messages, onSubmit, isLoading, onNewGame, activityItems = [], currentTurn = 0 }: ChatPanelProps) {
+export default function ChatPanel({ messages, onSubmit, isLoading, onNewGame, activityItems = [], currentTurn = 0, onChangeToken }: ChatPanelProps) {
   const [input, setInput] = useState('');
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -158,16 +159,27 @@ export default function ChatPanel({ messages, onSubmit, isLoading, onNewGame, ac
               </p>
             </div>
           </div>
-          {hasMessages && (
-            <button
-              onClick={onNewGame}
-              disabled={isLoading}
-              className="p-2 rounded-lg hover:bg-bg-tertiary transition-colors disabled:opacity-50"
-              title="Start new game"
-            >
-              <RotateCcw className="w-4 h-4 text-text-muted" />
-            </button>
-          )}
+          <div className="flex items-center gap-1">
+            {hasMessages && (
+              <button
+                onClick={onNewGame}
+                disabled={isLoading}
+                className="p-2 rounded-lg hover:bg-bg-tertiary transition-colors disabled:opacity-50"
+                title="Start new game"
+              >
+                <RotateCcw className="w-4 h-4 text-text-muted" />
+              </button>
+            )}
+            {onChangeToken && (
+              <button
+                onClick={onChangeToken}
+                className="p-2 rounded-lg hover:bg-bg-tertiary transition-colors"
+                title="Change access key"
+              >
+                <KeyRound className="w-4 h-4 text-text-muted" />
+              </button>
+            )}
+          </div>
         </div>
       </div>
 

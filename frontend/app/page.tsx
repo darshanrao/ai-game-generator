@@ -3,6 +3,7 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
 import ChatPanel from '@/components/ChatPanel';
 import GamePreview from '@/components/GamePreview';
+import TokenGate from '@/components/TokenGate';
 import { streamChat, getGameUrl, APIError, ChatMessage } from '@/lib/api';
 import { ActivityItem } from '@/components/ActivityFeed';
 
@@ -14,6 +15,21 @@ interface GameSession {
 }
 
 export default function Home() {
+  // Token auth — persisted in localStorage
+  const [token, setToken] = useState<string | null>(null);
+  const [tokenError, setTokenError] = useState(false);
+
+  useEffect(() => {
+    const stored = localStorage.getItem('access_token');
+    if (stored) setToken(stored);
+  }, []);
+
+  const handleToken = useCallback((t: string) => {
+    setToken(t);
+    setTokenError(false);
+    localStorage.setItem('access_token', t);
+  }, []);
+
   const [session, setSession] = useState<GameSession>({
     gameId: null,
     gameUrl: null,
@@ -24,9 +40,11 @@ export default function Home() {
   const [activityItems, setActivityItems] = useState<ActivityItem[]>([]);
   const [currentTurn, setCurrentTurn] = useState(0);
 
-  // Use ref to always get current gameId (avoids stale closure)
+  // Use refs to always get current values (avoids stale closure in useCallback)
   const gameIdRef = useRef<string | null>(null);
   gameIdRef.current = session.gameId;
+  const tokenRef = useRef<string | null>(null);
+  tokenRef.current = token;
 
   // AbortController ref — cancelled when component unmounts or a new submit starts
   const abortRef = useRef<AbortController | null>(null);
@@ -60,7 +78,7 @@ export default function Home() {
     const currentGameId = gameIdRef.current;
 
     try {
-      for await (const event of streamChat(message, currentGameId ?? undefined, controller.signal)) {
+      for await (const event of streamChat(message, currentGameId ?? undefined, controller.signal, tokenRef.current ?? undefined)) {
         switch (event.type) {
           case 'game_created':
             gameIdRef.current = event.game_id!;
@@ -134,6 +152,15 @@ export default function Home() {
       // Ignore intentional cancellation (unmount / new submit)
       if (error instanceof Error && error.name === 'AbortError') return;
 
+      // Wrong token — clear it and show the gate again
+      if (error instanceof APIError && error.status === 401) {
+        localStorage.removeItem('access_token');
+        setToken(null);
+        setTokenError(true);
+        setSession(prev => ({ ...prev, status: 'idle' }));
+        return;
+      }
+
       const errorMessage = error instanceof APIError
         ? error.message
         : 'An unexpected error occurred. Please try again.';
@@ -171,6 +198,11 @@ export default function Home() {
     ? `${session.gameUrl}?refresh=${refreshKey}`
     : null;
 
+  // Show token gate if no token is stored
+  if (!token) {
+    return <TokenGate onToken={handleToken} error={tokenError} />;
+  }
+
   return (
     <div className="h-screen flex overflow-hidden">
       {/* Left Panel - Chat */}
@@ -182,6 +214,11 @@ export default function Home() {
           onNewGame={handleNewGame}
           activityItems={activityItems}
           currentTurn={currentTurn}
+          onChangeToken={() => {
+            localStorage.removeItem('access_token');
+            setToken(null);
+            setTokenError(false);
+          }}
         />
       </div>
 

@@ -35,3 +35,6 @@ Thumbs.db
 # Generated games (mounted as volume)
 generated_games/
 
+# Node modules (pre-installed in Docker image layer)
+**/node_modules/
+

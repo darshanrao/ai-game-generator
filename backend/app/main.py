@@ -60,6 +60,25 @@ async def _cleanup_old_games() -> None:
 # ── Lifespan ──────────────────────────────────────────────────────────────────
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # One-time npm install into template dir if missing (local dev without Docker pre-install)
+    template_dir = Path(TEMPLATE_DIR)
+    if not (template_dir / "node_modules").exists():
+        logger.info("Template node_modules missing — running one-time npm install...")
+        proc = await asyncio.create_subprocess_exec(
+            'npm', 'install', cwd=str(template_dir),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=300)
+            if proc.returncode == 0:
+                logger.info("Template npm install complete — all games will use shared node_modules")
+            else:
+                logger.warning(f"Template npm install failed — games will install per-game as fallback: {stderr.decode()}")
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.communicate()
+            logger.warning("Template npm install timed out — games will install per-game as fallback")
+
     cleanup_task = asyncio.create_task(_cleanup_old_games())
     logger.info(f"Game cleanup task started (max age: {GAME_MAX_AGE_HOURS}h)")
     yield

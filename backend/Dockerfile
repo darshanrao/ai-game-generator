@@ -22,7 +22,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Install Playwright browsers
 RUN playwright install chromium
 
-# Copy application code
+# ---- template deps layer (cached unless package.json changes) ----
+COPY app/templates/phaser_template/package*.json ./app/templates/phaser_template/
+RUN cd ./app/templates/phaser_template && npm install
+
+# ---- rest of application (node_modules already installed above) ----
 COPY app/ ./app/
 
 # Create directory for generated games (mount as volume in production)

@@ -5,6 +5,7 @@ search_files, run_build, run_playtest, get_phaser_docs, generate_asset, and prep
 """
 import asyncio
 import re
+import shutil
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 import logging
@@ -1159,9 +1160,14 @@ class ToolExecutor:
         Returns:
             True if successful, False otherwise
         """
+        node_modules = self.game_path / 'node_modules'
+        if node_modules.exists():
+            logger.info("Shared node_modules available — skipping npm install")
+            return True
+
         try:
             logger.info(f"Running npm install in {self.game_path}")
-            
+
             process = await asyncio.create_subprocess_exec(
                 'npm', 'install',
                 cwd=str(self.game_path),

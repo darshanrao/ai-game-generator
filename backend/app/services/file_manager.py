@@ -1,8 +1,11 @@
+import logging
 import os
 import shutil
 import uuid
 from pathlib import Path
 from typing import Optional
+
+logger = logging.getLogger(__name__)
 
 
 class FileManager:
@@ -34,8 +37,19 @@ class FileManager:
         if game_path.exists():
             raise ValueError(f"Game with ID {game_id} already exists")
 
-        # Copy template to new game directory
-        shutil.copytree(self.template_dir, game_path)
+        # Copy template to new game directory, excluding node_modules
+        shutil.copytree(
+            self.template_dir,
+            game_path,
+            ignore=shutil.ignore_patterns('node_modules')
+        )
+
+        # Symlink to shared node_modules in template dir (fast path)
+        template_node_modules = self.template_dir.resolve() / 'node_modules'
+        if template_node_modules.exists():
+            (game_path / 'node_modules').symlink_to(template_node_modules)
+        else:
+            logger.warning("Shared node_modules not found — npm install will run per-game as fallback")
 
         return game_id, game_path
 
